@@ -142,7 +142,7 @@ function loader(
     const found = files.filter((f) => f.name === `blob-${item.id}.flion`);
     if (found.length !== 1 || found[0].size !== item.storedSize)
       throw new Error("Une pièce jointe manque ou existe en double sur Drive.");
-    const bytes = await conn.read(found[0].id);
+    const bytes = await conn.read(found[0].id, item.storedSize);
     if (bytes.byteLength !== item.storedSize)
       throw new Error("Une pièce jointe Drive est incomplète.");
     return bytes;

@@ -229,8 +229,9 @@ describe("Notes account and empty workspace flow", () => {
     });
     expect(fireEvent.paste(composer,{clipboardData:{items:[{kind:"string",type:"text/plain"}],files:[]}})).toBe(true);
     const large=new File(["x"],"trop.png",{type:"image/png"}); Object.defineProperty(large,"size",{value:26*1024**2});
+    Object.defineProperty(large,"arrayBuffer",{value:async()=>new Uint8Array([0]).buffer});
     fireEvent.paste(composer,{clipboardData:{items:[],files:[large]}});
-    await screen.findByText("25 Mio maximum par fichier.");
+    await screen.findByText("La taille du fichier a changé pendant sa lecture.");
     expect(screen.queryByRole("button",{name:"Retirer trop.png"})).toBeNull();
   });
   it("queues dropped and selected files in the original draft, then sends and downloads on demand", async () => {
@@ -294,14 +295,31 @@ describe("Notes account and empty workspace flow", () => {
     });
     fireEvent.click(screen.getByRole("button", {name:"Télécharger premier.txt"}));
     await screen.findByText("Téléchargement lancé · premier.txt");
-    const oversized = makeFile("small","gros.bin"); Object.defineProperty(oversized,"size",{value:26*1024**2});
+    const length = 26 * 1024 ** 2;
+    const video = new File([new Uint8Array(length)], "film.webm");
+    Object.defineProperty(video,"arrayBuffer",{value:async()=>new ArrayBuffer(length)});
     await waitFor(() => expect((screen.getByRole("button",{name:"Ajouter des fichiers"}) as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.drop(conversation,{dataTransfer:{...transfer,files:[oversized]}});
-    await screen.findByText("25 Mio maximum par fichier.");
+    fireEvent.drop(conversation,{dataTransfer:{...transfer,files:[video]}});
+    await screen.findByRole("button",{name:"Retirer film.webm"});
     expect((await inspectManifest(keyBytes(record),(await localManifest())!)).messages).toHaveLength(1);
     fireEvent.drop(document.body,{dataTransfer:transfer});
     expect(screen.queryByRole("button", {name:"Retirer premier.txt"})).toBeNull();
     expect((await inspectManifest(keyBytes(record),(await localManifest())!)).messages).toHaveLength(1);
+    const sendVideo = screen.getByRole<HTMLButtonElement>("button",{name:"Envoyer le message"});
+    await waitFor(() => expect(sendVideo.disabled).toBe(false));
+    fireEvent.click(sendVideo);
+    fireEvent.click(await screen.findByRole("button", {name:"Lire film.webm"}));
+    const dialog = await screen.findByRole("dialog", {name:"film.webm"});
+    const player = within(dialog).getByLabelText("film.webm") as HTMLVideoElement;
+    expect(player.controls).toBe(true);
+    expect(player.playsInline).toBe(true);
+    fireEvent.error(player);
+    expect(within(dialog).getByRole("alert")).toBeTruthy();
+    expect(within(dialog).getByRole("button", {name:"Télécharger la vidéo"})).toBeTruthy();
+    await waitFor(async () => {
+      const saved = await inspectManifest(keyBytes(record),(await localManifest())!);
+      expect(saved.messages.flatMap(message => message.attachments).find(file => file.name === "film.webm")?.size).toBe(length);
+    });
   });
   it("still warns about unsent Drive changes when its Google authorization must be renewed", async () => {
     const data = createData();

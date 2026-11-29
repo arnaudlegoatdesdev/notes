@@ -4,7 +4,7 @@ Une application personnelle pour les mémos, les photos et les fichiers, organis
 
 > Projet personnel développé rapidement à la demande de plusieurs personnes, avec une aide importante de l’IA pour le code, l’interface et la documentation. Il est indépendant de ma formation et de tout travail scolaire. Il ne représente pas une évaluation de mes compétences ou de mon apprentissage.
 
-[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.7/Notes_0.4.7_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.7/Notes_0.4.7_universal.dmg)
+[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.8/Notes_0.4.8_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.8/Notes_0.4.8_universal.dmg)
 
 ## Utilisation
 
@@ -59,7 +59,7 @@ Le site est statique, construit avec React, TypeScript et Vite. Cloudflare Pages
 
 ## Limites et vérification
 
-Fichiers de 25 Mio maximum. Export regroupé limité à 512 Mio ; l’import cloud est progressif. Les anciennes versions chiffrées restent sur Drive, donc supprimer un message ne purge pas immédiatement toutes ses copies historiques. La synchronisation fusionne les ajouts et les modifications de champs distincts. Deux modifications du même champ sont départagées par leur date, puis de façon déterministe en cas d’égalité. Une suppression prime sur la modification du même élément. Une note nouvelle envoyée dans un salon supprimé sur l’autre appareil conserve ce salon. L’historique cloud garde les versions précédentes.
+La taille des fichiers dépend de l’espace disponible, du quota Notes ou Drive et des capacités de l’appareil. Export regroupé limité à 512 Mio ; l’import cloud est progressif. Les anciennes versions chiffrées restent sur Drive, donc supprimer un message ne purge pas immédiatement toutes ses copies historiques. La synchronisation fusionne les ajouts et les modifications de champs distincts. Deux modifications du même champ sont départagées par leur date, puis de façon déterministe en cas d’égalité. Une suppression prime sur la modification du même élément. Une note nouvelle envoyée dans un salon supprimé sur l’autre appareil conserve ce salon. L’historique cloud garde les versions précédentes.
 
 Le code de chiffrement n’a pas été audité indépendamment. Les tests automatisés ne remplacent pas un essai de connexion avec un vrai compte Google. L’installeur possède une signature de mise à jour Tauri, distincte d’un certificat Windows Authenticode. [Sécurité](SECURITY.md).
 
@@ -111,3 +111,7 @@ Dix thèmes s’ajoutent aux six classiques. Les choix d’apparence s’appliqu
 ### Version 0.4.7
 
 Importez une sauvegarde existante vers un autre compte Google. Les espaces, salons et pièces jointes sont copiés dans le compte de destination. Le nouveau coffre peut être synchronisé avec son propre Drive. Une copie protégée a son propre chiffrement et prend en charge une liste facultative de destinataires dans Notes.
+
+### Version 0.4.8
+
+Les pièces jointes peuvent dépasser 25 Mio. La place disponible, le quota et la mémoire de l’appareil déterminent la taille utilisable. Mettez vos appareils à jour avant de synchroniser un fichier de plus de 25 Mio. Les vidéos s’ouvrent dans Notes depuis un message ou l’onglet **Fichiers**, selon les formats pris en charge par l’appareil.

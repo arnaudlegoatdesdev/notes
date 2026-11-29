@@ -255,9 +255,10 @@ export class GoogleConnection
     } while (pageToken);
     return files;
   }
-  async read(id: string): Promise<Uint8Array> {
+  async read(id: string, expectedBytes?: number): Promise<Uint8Array> {
     const response = await this.request(
       `${DRIVE}/files/${encodeURIComponent(id)}?alt=media`,
+      expectedBytes ? { signal: transferTimeout(expectedBytes) } : undefined,
     );
     return new Uint8Array(await response.arrayBuffer());
   }
@@ -306,6 +307,7 @@ export class GoogleConnection
       );
     const response = await this.request(location, {
       method: "PUT",
+      signal: transferTimeout(bytes.byteLength),
       headers: { "Content-Type": "application/octet-stream" },
       body: bytesBody(bytes),
     });
@@ -339,4 +341,8 @@ export class GoogleConnection
           : Number(data.storageQuota.limit),
     };
   }
+}
+
+function transferTimeout(bytes: number): AbortSignal {
+  return AbortSignal.timeout(Math.min(2_147_483_647, Math.max(60_000, Math.ceil(bytes / 128))));
 }

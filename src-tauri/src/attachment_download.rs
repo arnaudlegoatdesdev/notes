@@ -5,8 +5,6 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 
-const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
-
 #[tauri::command]
 pub async fn save_attachment(
     app: AppHandle,
@@ -16,9 +14,6 @@ pub async fn save_attachment(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("Le fichier à enregistrer est invalide.".into());
     };
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err("25 Mio maximum par fichier.".into());
-    }
     let name = request
         .headers()
         .get("x-notes-filename")

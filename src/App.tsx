@@ -12,6 +12,7 @@ import {
   Bookmark,
   Image,
   FileText,
+  Play,
   Plane,
   Code,
   Heart,
@@ -73,7 +74,6 @@ import {
   importBackupCopy,
   clearLocalVault,
   MAX_ATTACHMENTS_PER_MESSAGE,
-  MAX_FILE_BYTES,
   type VaultSession,
   inspectManifest,
   localManifest,
@@ -109,6 +109,8 @@ import SortableChannels from "./components/SortableChannels";
 import TextAttachment from "./components/TextAttachment";
 import { textPreviewKind } from "./text-preview";
 import AttachmentImage from "./components/AttachmentImage";
+import AttachmentVideo from "./components/AttachmentVideo";
+import { videoMime } from "./video-attachment";
 import ImageViewer from "./components/ImageViewer";
 import ProfileAvatar from "./components/ProfileAvatar";
 import {useChatFileDrop, readNativeDroppedFile} from "./file-drop";
@@ -805,7 +807,6 @@ export default function App() {
         for (const item of items) {
           try {
             const file = typeof item === "string" ? await readNativeDroppedFile(item) : item;
-            if (file.size > MAX_FILE_BYTES) throw new Error("25 Mio maximum par fichier.");
             const added = await currentSession.addFile(file);
             setQueuedByChannel((all) => ({ ...all, [destination]: [...(all[destination] || []), added] }));
           } catch (error) {
@@ -866,8 +867,12 @@ export default function App() {
     void run(async () => {
       const blob = await getFile(a);
       if (!blob) throw new Error("Fichier indisponible.");
-      setGallery({ url: URL.createObjectURL(blob), attachment: a });
+      const mime = videoMime(a);
+      const media = mime && blob.type !== mime ? blob.slice(0, blob.size, mime) : blob;
+      setGallery({ url: URL.createObjectURL(media), attachment: a });
     });
+  const openAttachment = (a: Attachment) =>
+    a.mime.startsWith("image/") || videoMime(a) ? preview(a) : download(a);
   const exportBackup = (protection?: BackupProtection) =>
     void run(async () => {
       await changes.current?.flush();
@@ -1633,26 +1638,24 @@ export default function App() {
                     <button
                       key={`${m.id}-${a.id}`}
                       className="file-tile"
-                      onClick={() =>
-                        a.mime.startsWith("image/") ? preview(a) : download(a)
-                      }
+                      onClick={() => openAttachment(a)}
                       aria-label={
                         a.mime.startsWith("image/")
                           ? `Agrandir ${a.name}`
-                          : `Télécharger ${a.name}`
+                          : videoMime(a) ? `Lire ${a.name}` : `Télécharger ${a.name}`
                       }
                     >
                       {a.mime.startsWith("image/") ? (
                         <AttachmentImage attachment={a} load={getFile} tile />
                       ) : (
                         <div className="file-tile-icon">
-                          <FileText size={30} />
+                          {videoMime(a) ? <Play size={30} /> : <FileText size={30} />}
                         </div>
                       )}
                       <strong>{a.name}</strong>
                       <span>
                         {bytes(a.size)}
-                        <Download size={14} />
+                        {videoMime(a) ? <Play size={14} /> : <Download size={14} />}
                       </span>
                     </button>
                   )),
@@ -1789,16 +1792,13 @@ export default function App() {
                                       onOpen={() => preview(a)}
                                     />
                                   ) : (
-                                    <FileText size={22} />
+                                    videoMime(a) ? <Play size={22} /> : <FileText size={22} />
                                   )}
                                   <div className="attachment-details">
                                     <button
                                       className="attachment-name"
-                                      onClick={() =>
-                                        a.mime.startsWith("image/")
-                                          ? preview(a)
-                                          : download(a)
-                                      }
+                                      aria-label={videoMime(a) ? `Lire ${a.name}` : undefined}
+                                      onClick={() => openAttachment(a)}
                                     >
                                       <strong>{a.name}</strong>
                                       <span>{bytes(a.size)}</span>
@@ -2010,7 +2010,12 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {gallery && (
+      {gallery && (videoMime(gallery.attachment) ? (
+        <Modal title={gallery.attachment.name} onClose={() => setGallery(null)} wide>
+          <AttachmentVideo key={gallery.url} url={gallery.url} name={gallery.attachment.name}
+            onDownload={() => download(gallery.attachment)} downloading={busy} />
+        </Modal>
+      ) : (
         <ImageViewer
           url={gallery.url}
           name={gallery.attachment.name}
@@ -2018,7 +2023,7 @@ export default function App() {
           downloading={busy}
           onClose={() => setGallery(null)}
         />
-      )}
+      ))}
       {closeError && <Modal title="Synchronisation en attente" onClose={() => setCloseError(null)}>
         <p className="modal-copy">{closeError}</p>
         <p className="modal-copy">{changes.current?.unsaved ? "Certaines modifications ne sont pas encore enregistrées." : "Vos modifications restent enregistrées sur cet appareil."}</p>

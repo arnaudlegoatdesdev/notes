@@ -16,7 +16,6 @@ const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const ITERATIONS = 600_000;
 export const MIN_PASSPHRASE_LENGTH = 8;
-export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 100;
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const MAX_FILE_COUNT = 10_000;
@@ -248,7 +247,7 @@ function timestamp(value: unknown): value is string { return typeof value === 's
 function uuid(value: unknown): value is string { return typeof value === 'string' && UUID.test(value); }
 function attachment(value: unknown): value is Attachment {
   if (!isRecord(value)) return false;
-  return uuid(value.id) && text(value.name, 1024, false) && text(value.mime, 255) && number(value.size, MAX_FILE_BYTES) && number(value.storedSize, MAX_FILE_BYTES + 36) && value.storedSize === value.size + 36;
+  return uuid(value.id) && text(value.name, 1024, false) && text(value.mime, 255) && number(value.size) && number(value.storedSize) && value.storedSize === value.size + 36;
 }
 function validateData(value: unknown): asserts value is VaultData {
   if (!isRecord(value) || (value.version !== 1 && value.version !== 2) || !uuid(value.id) || !timestamp(value.createdAt)) invalid();
@@ -350,7 +349,7 @@ async function decryptManifest(manifest: Uint8Array, passphrase: VaultSecret): P
   return { key, salt, data };
 }
 async function decryptFile(bytes: Uint8Array, id: string, key: CryptoKey): Promise<Uint8Array<ArrayBuffer>> {
-  if (bytes.byteLength < 36 || bytes.byteLength > MAX_FILE_BYTES + 36 || !startsWith(bytes, FILE_MAGIC)) throw new Error('Pièce jointe endommagée.');
+  if (bytes.byteLength < 36 || !startsWith(bytes, FILE_MAGIC)) throw new Error('Pièce jointe endommagée.');
   try {
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: copy(bytes.subarray(8, 20)), additionalData: concat(FILE_MAGIC, encoder.encode(id)) }, key, copy(bytes.subarray(20))));
   } catch { throw new Error('Pièce jointe endommagée.'); }
@@ -479,7 +478,7 @@ export async function importVault(passphrase: VaultSecret, bundle: EncryptedBund
   const manifest = copy(bundle.manifest);
   const files: Record<string, Uint8Array> = Object.create(null);
   for (const [id, bytes] of Object.entries(bundle.files)) {
-    if (!uuid(id) || !(bytes instanceof Uint8Array) || bytes.byteLength < 36 || bytes.byteLength > MAX_FILE_BYTES + 36) invalid();
+    if (!uuid(id) || !(bytes instanceof Uint8Array) || bytes.byteLength < 36) invalid();
     files[id] = copy(bytes);
   }
   return stageVault(passphrase, manifest, async item => files[item.id], expectedRevision, false, data => {
@@ -678,7 +677,7 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
     addFile(file) {
       return enqueue(async () => {
         const current = active();
-        if (!file || !number(file.size, MAX_FILE_BYTES) || !text(file.name, 1024, false) || !text(file.type, 255)) throw new Error('Chaque fichier doit faire au maximum 25 Mo.');
+        if (!file || !number(file.size) || !text(file.name, 1024, false) || !text(file.type, 255)) throw new Error('Pièce jointe invalide.');
         const state = await storage(current.epoch);
         if (Object.keys(state.fileSizes).length >= MAX_FILE_COUNT) throw new Error('Le nombre maximal de pièces jointes est atteint.');
         // Check the bound before allocating or reading the file.

@@ -6,7 +6,7 @@ export interface CloudConnection {
   provider: CloudProvider;
   account: string;
   list(): Promise<CloudFile[]>;
-  read(id: string): Promise<Uint8Array>;
+  read(id: string, expectedBytes?: number): Promise<Uint8Array>;
   create(name: string, bytes: Uint8Array): Promise<CloudFile>;
   quota(): Promise<CloudQuota | null>;
   disconnect(): Promise<void>;

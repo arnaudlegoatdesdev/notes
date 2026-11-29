@@ -10,7 +10,6 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const MAX = 512 * 1024 * 1024;
 const MAX_MANIFEST = 16 * 1024 * 1024;
-const MAX_FILE = 25 * 1024 * 1024 + 36;
 const MAX_ENTRIES = 10_002; // Up to 10,000 attachments, manifest and optional access record.
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 
@@ -18,7 +17,7 @@ function invalid(): never { throw new Error('Sauvegarde Notes invalide ou incomp
 function entrySize(name: string, size: number, protectedCopy = false): number {
   if (name === 'access') { if (!Number.isSafeInteger(size) || size < 1 || size > (protectedCopy ? 8192 : 2048)) invalid(); return 14 + size; }
   if (name !== 'manifest' && !uuid.test(name)) invalid();
-  if (!Number.isSafeInteger(size) || size < (name === 'manifest' ? 52 : 36) || size > (name === 'manifest' ? MAX_MANIFEST : MAX_FILE)) invalid();
+  if (!Number.isSafeInteger(size) || size < (name === 'manifest' ? 52 : 36) || size > (name === 'manifest' ? MAX_MANIFEST : MAX)) invalid();
   return 8 + encoder.encode(name).byteLength + size;
 }
 function header(name: string, size: number): Blob {
