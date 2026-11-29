@@ -23,8 +23,25 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(lifecycle::PendingWork::default())
         .manage(file_drop::DroppedFiles::default())
+        .manage(attachment_download::AttachmentDownloads::default())
         .on_window_event(file_drop::window_event)
-        .invoke_handler(tauri::generate_handler![attachment_download::save_attachment, file_drop::read_dropped_file, session::native_google_profile, lifecycle::set_pending_work, lifecycle::finish_background_exit, links::open_external, links::fetch_link_resource, oauth::native_authorize, session::native_cached_session, session::native_refresh_google, session::native_clear_session, updater_enabled])
+        .invoke_handler(tauri::generate_handler![
+            attachment_download::begin_attachment_download,
+            attachment_download::append_attachment_download,
+            attachment_download::finish_attachment_download,
+            attachment_download::cancel_attachment_download,
+            file_drop::read_dropped_file,
+            session::native_google_profile,
+            lifecycle::set_pending_work,
+            lifecycle::finish_background_exit,
+            links::open_external,
+            links::fetch_link_resource,
+            oauth::native_authorize,
+            session::native_cached_session,
+            session::native_refresh_google,
+            session::native_clear_session,
+            updater_enabled
+        ])
         .build(tauri::generate_context!())
         .expect("Impossible de démarrer Notes")
         .run(lifecycle::handle_exit);

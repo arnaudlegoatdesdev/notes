@@ -1604,6 +1604,15 @@ input[type="file"] {
 .toast > .icon-button {
   margin-right: -5px;
 }
+.download-status {
+  display: grid;
+  width: max-content;
+  overflow-wrap: anywhere;
+}
+.download-status progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
 .settings-layout {
   display: grid;
   grid-template-columns: 155px minmax(0, 1fr);

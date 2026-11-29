@@ -4,7 +4,7 @@ Une application personnelle pour les mémos, les photos et les fichiers, organis
 
 > Projet personnel développé rapidement à la demande de plusieurs personnes, avec une aide importante de l’IA pour le code, l’interface et la documentation. Il est indépendant de ma formation et de tout travail scolaire. Il ne représente pas une évaluation de mes compétences ou de mon apprentissage.
 
-[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.8/Notes_0.4.8_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.8/Notes_0.4.8_universal.dmg)
+[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.9/Notes_0.4.9_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.9/Notes_0.4.9_universal.dmg)
 
 ## Utilisation
 
@@ -111,6 +111,11 @@ Dix thèmes s’ajoutent aux six classiques. Les choix d’apparence s’appliqu
 ### Version 0.4.7
 
 Importez une sauvegarde existante vers un autre compte Google. Les espaces, salons et pièces jointes sont copiés dans le compte de destination. Le nouveau coffre peut être synchronisé avec son propre Drive. Une copie protégée a son propre chiffrement et prend en charge une liste facultative de destinataires dans Notes.
+
+### Version 0.4.9
+
+- Windows et macOS ouvrent la boîte d’enregistrement avant de préparer le fichier et affichent sa progression.
+- Les fichiers volumineux sont écrits par blocs. Notes confirme l’enregistrement ou affiche l’erreur rencontrée.
 
 ### Version 0.4.8
 

@@ -33,6 +33,7 @@ export interface VaultSession {
   mergeRemote(base: VaultData, remote: VaultData, load: (attachment: Attachment) => Promise<Uint8Array>): Promise<void>;
   addFile(file: File): Promise<Attachment>;
   readFile(attachment: Attachment): Promise<Blob>;
+  readFileBytes(attachment: Attachment): Promise<Uint8Array<ArrayBuffer>>;
   removeFile(id: string): Promise<void>;
   exportBundle(): Promise<EncryptedBundle>;
   exportManifest(): Promise<Uint8Array>;
@@ -351,7 +352,9 @@ async function decryptManifest(manifest: Uint8Array, passphrase: VaultSecret): P
 async function decryptFile(bytes: Uint8Array, id: string, key: CryptoKey): Promise<Uint8Array<ArrayBuffer>> {
   if (bytes.byteLength < 36 || !startsWith(bytes, FILE_MAGIC)) throw new Error('Pièce jointe endommagée.');
   try {
-    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: copy(bytes.subarray(8, 20)), additionalData: concat(FILE_MAGIC, encoder.encode(id)) }, key, copy(bytes.subarray(20))));
+    const ciphertext = bytes.subarray(20);
+    const input = ciphertext.buffer instanceof ArrayBuffer ? ciphertext as Uint8Array<ArrayBuffer> : copy(ciphertext);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: copy(bytes.subarray(8, 20)), additionalData: concat(FILE_MAGIC, encoder.encode(id)) }, key, input));
   } catch { throw new Error('Pièce jointe endommagée.'); }
 }
 
@@ -607,6 +610,19 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
       data = snapshot;
     });
   }
+  function readFileBytes(input: Attachment) {
+    const item = structuredClone(input);
+    return enqueue(async () => {
+      const current = active();
+      if (!attachment(item)) throw new Error('Pièce jointe invalide.');
+      const { state, bytes } = await readOneFile(item.id); check(current.epoch);
+      if (state?.revision !== revision) throw conflict();
+      if (!bytes || bytes.byteLength !== item.storedSize) throw new Error('Pièce jointe manquante.');
+      const plaintext = await decryptFile(bytes, item.id, current.key); check(current.epoch);
+      if (plaintext.byteLength !== item.size) throw new Error('Pièce jointe endommagée.');
+      return plaintext;
+    });
+  }
   return {
     get data() { return structuredClone(active().data); },
     save(nextData) {
@@ -692,19 +708,11 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
         return { id, name: file.name, mime: file.type || 'application/octet-stream', size: file.size, storedSize: bytes.byteLength };
       });
     },
-    readFile(input) {
+    async readFile(input) {
       const item = structuredClone(input);
-      return enqueue(async () => {
-        const current = active();
-        if (!attachment(item)) throw new Error('Pièce jointe invalide.');
-        const { state, bytes } = await readOneFile(item.id); check(current.epoch);
-        if (state?.revision !== revision) throw conflict();
-        if (!bytes || bytes.byteLength !== item.storedSize) throw new Error('Pièce jointe manquante.');
-        const plaintext = await decryptFile(bytes, item.id, current.key); check(current.epoch);
-        if (plaintext.byteLength !== item.size) throw new Error('Pièce jointe endommagée.');
-        return new Blob([plaintext], { type: item.mime });
-      });
+      return new Blob([await readFileBytes(item)], { type: item.mime });
     },
+    readFileBytes,
     removeFile(id) {
       return enqueue(async () => {
         const current = active();

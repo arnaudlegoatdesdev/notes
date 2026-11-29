@@ -115,7 +115,7 @@ import ImageViewer from "./components/ImageViewer";
 import ProfileAvatar from "./components/ProfileAvatar";
 import {useChatFileDrop, readNativeDroppedFile} from "./file-drop";
 import {clipboardImages} from "./clipboard-images";
-import { saveAttachment } from "./attachment-download";
+import { saveAttachment, type DownloadProgress } from "./attachment-download";
 import { useMobileViewport } from "./mobile-viewport";
 import { selectTheme, visibleTheme } from "./core/themes";
 import ThemeChooser from "./components/ThemeChooser";
@@ -323,6 +323,7 @@ export default function App() {
   const [syncError, setSyncError] = useState(""),
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
+  const [downloading, setDownloading] = useState<{ name: string; progress: DownloadProgress } | null>(null);
   useEffect(() => handleNativeLinks(setNotice), []);
   useEffect(() => {
     if (!identity || identity.picture || busy) return;
@@ -857,11 +858,22 @@ export default function App() {
   );
   const download = (a: Attachment) =>
     void run(async () => {
-      const blob = await getFile(a);
-      if (!blob) throw new Error("Ce fichier n’est plus disponible.");
-      const result = await saveAttachment(blob, a.name);
-      if (result === "saved") setNotice(`Fichier enregistré · ${a.name}`);
-      if (result === "started") setNotice(`Téléchargement lancé · ${a.name}`);
+      setNotice("");
+      try {
+        const result = await saveAttachment(
+          a,
+          async () => session.current?.readFileBytes(a),
+          (progress) => setDownloading({ name: a.name, progress }),
+        );
+        if (result === "saved") setNotice(`Fichier enregistré · ${a.name}`);
+        if (result === "started") setNotice(`Téléchargement lancé · ${a.name}`);
+        if (result === "cancelled") setNotice(`Enregistrement annulé · ${a.name}`);
+      } catch (error) {
+        const detail = error instanceof Error ? ` ${error.message}` : "";
+        setNotice(`Téléchargement impossible · ${a.name}.${detail}`);
+      } finally {
+        setDownloading(null);
+      }
     });
   const preview = (a: Attachment) =>
     void run(async () => {
@@ -1979,7 +1991,19 @@ export default function App() {
           queueFiles(files);
         }}
       />
-      {notice && <Toast text={notice} onClose={() => setNotice("")} />}
+      {downloading ? (
+        <div className="toast download-status">
+          <div role="status">
+            {downloading.progress.phase === "choosing" ? "Choisissez où enregistrer" :
+              downloading.progress.phase === "preparing" ? "Préparation du fichier" :
+              "Enregistrement en cours"} · {downloading.name}
+            {downloading.progress.phase === "writing" && <> · {downloading.progress.percent} %</>}
+          </div>
+          {downloading.progress.phase === "writing" && (
+            <progress aria-label="Progression de l’enregistrement" max={100} value={downloading.progress.percent} />
+          )}
+        </div>
+      ) : notice && <Toast text={notice} onClose={() => setNotice("")} />}
       {installOffer && desktopDownload && (
         <Modal title="Installer Notes" onClose={dismissInstall}>
           <p className="modal-copy">
