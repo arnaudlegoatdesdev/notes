@@ -80,6 +80,54 @@ async function readState(): Promise<StoredState | undefined> {
   finally { db.close(); }
 }
 function physicalKey(state: StoredState, id: string): string { return state.fileKeys?.[id] ?? id; }
+const STORAGE_PART_SIZE = 16 * 1024 * 1024;
+interface StoredFileParts { size: number; partSize: number; }
+function isByteArray(value: unknown): value is Uint8Array {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8Array]';
+}
+function deleteStoredFile(store: IDBObjectStore, key: string) {
+  store.delete(key);
+  store.delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER]));
+}
+function writeStoredFile(store: IDBObjectStore, key: string, bytes: Uint8Array) {
+  deleteStoredFile(store, key);
+  // Keep each IndexedDB record within the browser's serialization limit.
+  if (bytes.byteLength <= STORAGE_PART_SIZE) {
+    store.put(copy(bytes), key);
+    return;
+  }
+  store.put({ size: bytes.byteLength, partSize: STORAGE_PART_SIZE } satisfies StoredFileParts, key);
+  for (let offset = 0; offset < bytes.byteLength; offset += STORAGE_PART_SIZE) {
+    store.put(copy(bytes.subarray(offset, offset + STORAGE_PART_SIZE)), [key, offset]);
+  }
+}
+function readStoredFile(store: IDBObjectStore, key: string, size: number, done: (bytes?: Uint8Array) => void) {
+  const request = store.get(key);
+  request.onsuccess = () => {
+    const stored: Uint8Array | StoredFileParts | undefined = request.result;
+    if (isByteArray(stored)) {
+      done(stored.byteLength === size ? stored : undefined);
+      return;
+    }
+    if (!stored || stored.size !== size || stored.partSize !== STORAGE_PART_SIZE) {
+      done();
+      return;
+    }
+    const bytes = new Uint8Array(size);
+    const readPart = (offset: number) => {
+      const part = store.get([key, offset]);
+      part.onsuccess = () => {
+        const chunk = part.result;
+        const length = Math.min(STORAGE_PART_SIZE, size - offset);
+        if (!isByteArray(chunk) || chunk.byteLength !== length) { done(); return; }
+        bytes.set(chunk, offset);
+        if (offset + length < size) readPart(offset + length);
+        else done(bytes);
+      };
+    };
+    readPart(0);
+  };
+}
 async function readStorage(): Promise<{ state?: StoredState; files: Record<string, Uint8Array> }> {
   const db = await database();
   try {
@@ -92,12 +140,12 @@ async function readStorage(): Promise<{ state?: StoredState; files: Record<strin
     req.onsuccess = () => {
       state = req.result;
       if (!state) return;
-      for (const id of Object.keys(state.fileSizes)) {
-        const get = tx.objectStore('files').get(physicalKey(state, id));
-        get.onsuccess = () => {
-          if (!(get.result instanceof Uint8Array)) { failure = new Error('Une pièce jointe locale est manquante.'); tx.abort(); return; }
-          files[id] = get.result;
-        };
+      const store = tx.objectStore('files');
+      for (const [id, size] of Object.entries(state.fileSizes)) {
+        readStoredFile(store, physicalKey(state, id), size, (bytes) => {
+          if (!bytes) { failure = new Error('Une pièce jointe locale est manquante.'); tx.abort(); return; }
+          files[id] = bytes;
+        });
       }
     };
     try { await done; } catch (error) { throw failure ?? error; }
@@ -120,7 +168,7 @@ async function replaceStorage(expected: string | undefined, manifest: Uint8Array
       if ((req.result as StoredState | undefined)?.revision !== expected) { mismatch = true; tx.abort(); return; }
       state.put({ revision, manifest: copy(manifest), fileSizes: Object.fromEntries(Object.entries(files).map(([id, bytes]) => [id, bytes.byteLength])) } satisfies StoredState, 'vault');
       const store = tx.objectStore('files');
-      for (const [id, bytes] of Object.entries(files)) store.put(copy(bytes), id);
+      for (const [id, bytes] of Object.entries(files)) writeStoredFile(store, id, bytes);
     };
     try { await done; } catch (error) { if (mismatch) throw conflict(); throw error; }
     return revision;
@@ -145,7 +193,7 @@ async function updateStorage(expected: string, manifest: Uint8Array, fileSizes: 
         const store = tx.objectStore('files');
         for (const [id, bytes] of Object.entries(changes)) {
           const objectKey = physicalKey(current, id);
-          if (bytes) store.put(copy(bytes), objectKey); else store.delete(objectKey);
+          if (bytes) writeStoredFile(store, objectKey, bytes); else deleteStoredFile(store, objectKey);
         }
         state.put({ revision, manifest: copy(manifest), fileSizes: { ...fileSizes }, fileKeys } satisfies StoredState, 'vault');
       } catch (error) { failure = error; tx.abort(); }
@@ -165,8 +213,7 @@ async function readOneFile(id: string): Promise<{ state?: StoredState; bytes?: U
     req.onsuccess = () => {
       state = req.result;
       if (!state || state.fileSizes[id] === undefined) return;
-      const get = tx.objectStore('files').get(physicalKey(state, id));
-      get.onsuccess = () => { bytes = get.result; };
+      readStoredFile(tx.objectStore('files'), physicalKey(state, id), state.fileSizes[id], file => { bytes = file; });
     };
     await done;
     return { state, bytes };
@@ -177,7 +224,8 @@ async function removeObjects(keys: string[]): Promise<void> {
   const db = await database();
   try {
     const tx = db.transaction('files', 'readwrite'); const done = completion(tx);
-    for (const key of keys) tx.objectStore('files').delete(key);
+    const store = tx.objectStore('files');
+    for (const key of keys) deleteStoredFile(store, key);
     await done;
   } finally { db.close(); }
 }
@@ -193,7 +241,7 @@ async function cleanUnreachableObjects(expectedRevision: string): Promise<void> 
       const live = new Set(Object.keys(state.fileSizes).map(id => physicalKey(state, id)));
       const store = tx.objectStore('files');
       const keys = store.getAllKeys();
-      keys.onsuccess = () => { for (const key of keys.result) if (typeof key === 'string' && !live.has(key)) store.delete(key); };
+      keys.onsuccess = () => { for (const key of keys.result) if (typeof key === 'string' && !live.has(key)) deleteStoredFile(store, key); };
     };
     try { await done; } catch (error) { throw failure ?? error; }
   } finally { db.close(); }
@@ -202,7 +250,7 @@ async function stageObject(key: string, bytes: Uint8Array): Promise<void> {
   const db = await database();
   try {
     const tx = db.transaction('files', 'readwrite'); const done = completion(tx);
-    tx.objectStore('files').put(bytes, key);
+    writeStoredFile(tx.objectStore('files'), key, bytes);
     await done;
   } catch (error) { throw storageFailure(error); }
   finally { db.close(); }
@@ -226,7 +274,7 @@ async function activateStagedVault(expected: string | undefined, manifest: Uint8
         if ([...wanted].some(key => !existing.has(key))) { failure = new Error('Le téléchargement a été interrompu dans un autre onglet. Votre coffre précédent est conservé.'); tx.abort(); return; }
         stateStore.put({ revision, manifest, fileSizes, fileKeys } satisfies StoredState, 'vault');
         // Release old live files in the same transaction as the manifest switch.
-        if (current) for (const id of Object.keys(current.fileSizes)) { const key = physicalKey(current, id); if (!wanted.has(key)) fileStore.delete(key); }
+        if (current) for (const id of Object.keys(current.fileSizes)) { const key = physicalKey(current, id); if (!wanted.has(key)) deleteStoredFile(fileStore, key); }
       };
     };
     try { await done; } catch (error) { throw storageFailure(failure ?? error); }
