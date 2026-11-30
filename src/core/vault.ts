@@ -3,8 +3,8 @@ import { isSpaceImage } from './space-image';
 import { isClassicTheme } from './themes';
 import { withSpaces } from '../spaces';
 import type { Attachment, EncryptedBundle, VaultData } from './types';
-import { transferAttachments } from '../attachment-transfers';
 import { openLocalDatabase } from '../open-local-database';
+import { draftPrefix, emptyDraft, selectionKey, type ComposerSelection, type ComposerState, type Draft } from './composer-state';
 
 const DB_NAME = 'notes-vault-v2';
 let accountScope = '';
@@ -23,21 +23,36 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
-type StoredState = { revision: string; manifest: Uint8Array; fileSizes: Record<string, number>; fileKeys?: Record<string, string> };
+type StoredState = {
+  revision: string;
+  manifest: Uint8Array;
+  fileSizes: Record<string, number>;
+  fileKeys?: Record<string, string>;
+  remoteFiles?: string[];
+};
+type RemoteAttachmentLoader = (attachment: Attachment) => Promise<Uint8Array>;
+type ComposerUpdate = { key: string; value?: Uint8Array };
 export type VaultSecret = string | Uint8Array;
 export interface VaultSession {
   readonly data: VaultData;
   save(data: VaultData): Promise<void>;
-  update(change: (data: VaultData) => VaultData): Promise<void>;
+  update(change: (data: VaultData) => VaultData, sentDraft?: { channelId: string; draft: Draft }): Promise<void>;
+  readComposer(): Promise<ComposerState>;
+  saveSelection(selection: ComposerSelection): Promise<void>;
+  saveDraftText(channelId: string, text: string): Promise<void>;
+  removeDraftFile(channelId: string, id: string): Promise<void>;
+  discardDraft(channelId: string): Promise<void>;
   snapshot(): Promise<{data: VaultData; manifest: Uint8Array; revision: string}>;
-  mergeRemote(base: VaultData, remote: VaultData, load: (attachment: Attachment) => Promise<Uint8Array>): Promise<void>;
-  addFile(file: File): Promise<Attachment>;
+  mergeRemote(base: VaultData, remote: VaultData, availableRemotely: (attachment: Attachment) => boolean): Promise<void>;
+  setRemoteAttachmentLoader(load?: RemoteAttachmentLoader): void;
+  cacheRemoteAttachments(): Promise<void>;
+  addFile(file: File, draftChannel?: string): Promise<Attachment>;
   readFile(attachment: Attachment): Promise<Blob>;
   readFileBytes(attachment: Attachment): Promise<Uint8Array<ArrayBuffer>>;
   removeFile(id: string): Promise<void>;
   exportBundle(): Promise<EncryptedBundle>;
   exportManifest(): Promise<Uint8Array>;
-  readEncryptedFile(id: string): Promise<Uint8Array>;
+  readEncryptedFile(id: string, localOnly?: boolean): Promise<Uint8Array>;
   appendBackup(bundle: EncryptedBundle, secret: VaultSecret): Promise<string>;
   usedBytes(): Promise<number>;
   storageRevision(): Promise<string>;
@@ -80,6 +95,9 @@ async function readState(): Promise<StoredState | undefined> {
   finally { db.close(); }
 }
 function physicalKey(state: StoredState, id: string): string { return state.fileKeys?.[id] ?? id; }
+function localFileKeys(state: StoredState, sizes: Record<string, number>, remote: Set<string>): Record<string, string> {
+  return Object.fromEntries(Object.keys(sizes).filter(id => !remote.has(id)).map(id => [id, physicalKey(state, id)]));
+}
 const STORAGE_PART_SIZE = 16 * 1024 * 1024;
 interface StoredFileParts { size: number; partSize: number; }
 function isByteArray(value: unknown): value is Uint8Array {
@@ -175,7 +193,7 @@ async function replaceStorage(expected: string | undefined, manifest: Uint8Array
   } finally { db.close(); }
 }
 
-async function updateStorage(expected: string, manifest: Uint8Array, fileSizes: Record<string, number>, changes: Record<string, Uint8Array | undefined>, guard: () => void): Promise<string> {
+async function updateStorage(expected: string, manifest: Uint8Array, fileSizes: Record<string, number>, changes: Record<string, Uint8Array | undefined>, guard: () => void, composer?: ComposerUpdate): Promise<string> {
   const db = await database();
   try {
     const tx = db.transaction(['state', 'files'], 'readwrite');
@@ -189,13 +207,19 @@ async function updateStorage(expected: string, manifest: Uint8Array, fileSizes: 
         guard();
         const current = req.result as StoredState | undefined;
         if (current?.revision !== expected) throw conflict();
-        const fileKeys = Object.fromEntries(Object.keys(fileSizes).map(id => [id, physicalKey(current, id)]));
+        const remoteFiles = new Set(current.remoteFiles?.filter(id => fileSizes[id] !== undefined && !(id in changes)));
+        const fileKeys = localFileKeys(current, fileSizes, remoteFiles);
         const store = tx.objectStore('files');
         for (const [id, bytes] of Object.entries(changes)) {
           const objectKey = physicalKey(current, id);
           if (bytes) writeStoredFile(store, objectKey, bytes); else deleteStoredFile(store, objectKey);
         }
-        state.put({ revision, manifest: copy(manifest), fileSizes: { ...fileSizes }, fileKeys } satisfies StoredState, 'vault');
+        if (composer?.value) state.put(composer.value, composer.key);
+        else if (composer) state.delete(composer.key);
+        state.put({
+          revision, manifest: copy(manifest), fileSizes: { ...fileSizes }, fileKeys,
+          remoteFiles: [...remoteFiles],
+        } satisfies StoredState, 'vault');
       } catch (error) { failure = error; tx.abort(); }
     };
     try { await done; } catch (error) { throw storageFailure(failure ?? error); }
@@ -212,7 +236,7 @@ async function readOneFile(id: string): Promise<{ state?: StoredState; bytes?: U
     const req = tx.objectStore('state').get('vault');
     req.onsuccess = () => {
       state = req.result;
-      if (!state || state.fileSizes[id] === undefined) return;
+      if (!state || state.fileSizes[id] === undefined || state.remoteFiles?.includes(id)) return;
       readStoredFile(tx.objectStore('files'), physicalKey(state, id), state.fileSizes[id], file => { bytes = file; });
     };
     await done;
@@ -238,7 +262,7 @@ async function cleanUnreachableObjects(expectedRevision: string): Promise<void> 
     req.onsuccess = () => {
       const state = req.result as StoredState | undefined;
       if (state?.revision !== expectedRevision) { failure = conflict(); tx.abort(); return; }
-      const live = new Set(Object.keys(state.fileSizes).map(id => physicalKey(state, id)));
+      const live = new Set(Object.values(localFileKeys(state, state.fileSizes, new Set(state.remoteFiles))));
       const store = tx.objectStore('files');
       const keys = store.getAllKeys();
       keys.onsuccess = () => { for (const key of keys.result) if (typeof key === 'string' && !live.has(key)) deleteStoredFile(store, key); };
@@ -255,7 +279,7 @@ async function stageObject(key: string, bytes: Uint8Array): Promise<void> {
   } catch (error) { throw storageFailure(error); }
   finally { db.close(); }
 }
-async function activateStagedVault(expected: string | undefined, manifest: Uint8Array, fileSizes: Record<string, number>, fileKeys: Record<string, string>, guard: () => void = () => {}): Promise<string> {
+async function activateStagedVault(expected: string | undefined, manifest: Uint8Array, fileSizes: Record<string, number>, fileKeys: Record<string, string>, guard: () => void = () => {}, remoteFiles: string[] = []): Promise<string> {
   const db = await database();
   try {
     const tx = db.transaction(['state', 'files'], 'readwrite'); const done = completion(tx);
@@ -272,7 +296,7 @@ async function activateStagedVault(expected: string | undefined, manifest: Uint8
         const existing = new Set(keys.result);
         const wanted = new Set(Object.values(fileKeys));
         if ([...wanted].some(key => !existing.has(key))) { failure = new Error('Le téléchargement a été interrompu dans un autre onglet. Votre coffre précédent est conservé.'); tx.abort(); return; }
-        stateStore.put({ revision, manifest, fileSizes, fileKeys } satisfies StoredState, 'vault');
+        stateStore.put({ revision, manifest, fileSizes, fileKeys, remoteFiles } satisfies StoredState, 'vault');
         // Release old live files in the same transaction as the manifest switch.
         if (current) for (const id of Object.keys(current.fileSizes)) { const key = physicalKey(current, id); if (!wanted.has(key)) deleteStoredFile(fileStore, key); }
       };
@@ -412,6 +436,79 @@ async function encryptFile(plaintext: ArrayBuffer, id: string, key: CryptoKey): 
   return concat(FILE_MAGIC, iv, new Uint8Array(ciphertext));
 }
 
+function composerContext(data: VaultData, record: string): string {
+  return JSON.stringify([data.owner?.subject ?? '', data.id, record]);
+}
+
+async function decodeComposer(bytes: unknown, record: string, data: VaultData, key: CryptoKey): Promise<unknown> {
+  if (!isByteArray(bytes)) return undefined;
+  try {
+    const plaintext = await decryptFile(bytes, composerContext(data, record), key);
+    return JSON.parse(decoder.decode(plaintext));
+  } catch {
+    return undefined;
+  }
+}
+
+async function encodeComposer(keyName: string, entry: unknown, data: VaultData, key: CryptoKey): Promise<ComposerUpdate> {
+  if (entry === undefined) return { key: keyName };
+  const value = await encryptFile(encoder.encode(JSON.stringify(entry)).buffer, composerContext(data, keyName), key);
+  return { key: keyName, value };
+}
+
+function parseDraft(value: unknown): Draft {
+  if (!isRecord(value) || !text(value.text, 100_000) || !Array.isArray(value.files) || value.files.length > MAX_ATTACHMENTS_PER_MESSAGE) return emptyDraft();
+  return { text: value.text, files: value.files.filter(attachment) };
+}
+
+async function readComposerRecord(record: string, data: VaultData, key: CryptoKey): Promise<unknown> {
+  const db = await database();
+  try {
+    const bytes = await request(db.transaction('state').objectStore('state').get(record));
+    return decodeComposer(bytes, record, data, key);
+  } finally { db.close(); }
+}
+
+async function readStoredComposer(data: VaultData, key: CryptoKey, state: StoredState): Promise<ComposerState> {
+  const db = await database();
+  try {
+    const store = db.transaction('state').objectStore('state');
+    const range = IDBKeyRange.bound(draftPrefix, draftPrefix + '\uffff');
+    const [records, values, selectionBytes] = await Promise.all([
+      request(store.getAllKeys(range)), request(store.getAll(range)), request(store.get(selectionKey)),
+    ]);
+    const available = new Set(data.channels.map(channel => channel.id));
+    const sent = references(data);
+    const drafts: Record<string, Draft> = {};
+    for (const [index, record] of records.entries()) {
+      if (typeof record !== 'string') continue;
+      const channelId = record.slice(draftPrefix.length);
+      if (!available.has(channelId)) continue;
+      const draft = parseDraft(await decodeComposer(values[index], record, data, key));
+      draft.files = draft.files.filter(item => !sent.has(item.id) && state.fileSizes[item.id] === item.storedSize);
+      if (draft.text || draft.files.length) drafts[channelId] = draft;
+    }
+    const selected = await decodeComposer(selectionBytes, selectionKey, data, key);
+    const selection = isRecord(selected) && uuid(selected.spaceId) && (selected.channelId === '' || uuid(selected.channelId))
+      ? { spaceId: selected.spaceId, channelId: selected.channelId }
+      : undefined;
+    return { drafts, selection };
+  } finally { db.close(); }
+}
+
+async function writeComposerRecord(entry: ComposerUpdate, guard: () => void): Promise<void> {
+  const db = await database();
+  try {
+    guard();
+    const tx = db.transaction('state', 'readwrite');
+    const done = completion(tx);
+    const store = tx.objectStore('state');
+    if (entry.value) store.put(entry.value, entry.key);
+    else store.delete(entry.key);
+    await done;
+  } finally { db.close(); }
+}
+
 /** Exports a snapshot under a separate key, without sharing the live vault key. */
 export async function rekeyExport(vault: VaultSession, data: VaultData, secret: Uint8Array) {
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
@@ -453,9 +550,9 @@ export async function unlockVault(passphrase: VaultSecret): Promise<VaultSession
   if (!state) throw new Error('Aucun coffre sur cet appareil.');
   const result = await decryptManifest(copy(state.manifest), passphrase);
   ensureReferenceSizes(result.data, state.fileSizes);
-  // Draft attachment bytes are persisted before their message. A refreshed or
-  // locked composer cannot recover them, so reclaim only unreferenced objects.
-  const referenced = references(result.data);
+  const composer = await readStoredComposer(result.data, result.key, state);
+  const referenced = new Set(references(result.data).keys());
+  for (const draft of Object.values(composer.drafts)) for (const file of draft.files) referenced.add(file.id);
   const orphanIds = Object.keys(state.fileSizes).filter(id => !referenced.has(id));
   let revision = state.revision;
   if (orphanIds.length) {
@@ -465,7 +562,21 @@ export async function unlockVault(passphrase: VaultSecret): Promise<VaultSession
     revision = await updateStorage(state.revision, state.manifest, fileSizes, changes, () => undefined);
   }
   await cleanUnreachableObjects(revision);
-  return session(result.data, result.key, result.salt, revision);
+  return session(result.data, result.key, result.salt, revision, composer);
+}
+
+/** Restore authenticated Drive metadata; the confirmed attachments are opened on demand. */
+export async function importCloudManifest(passphrase: VaultSecret, input: Uint8Array, availableRemotely: (attachment: Attachment) => boolean): Promise<VaultSession> {
+  const manifest = copy(input);
+  const { key, salt, data } = await decryptManifest(manifest, passphrase);
+  const items = references(data);
+  const fileSizes = Object.fromEntries([...items].map(([id, item]) => {
+    if (!availableRemotely(item)) throw new Error('Une pièce jointe manque ou existe en double sur Drive.');
+    return [id, item.storedSize];
+  }));
+  quotaSizes(data, manifest, fileSizes);
+  const revision = await activateStagedVault(undefined, manifest, fileSizes, {}, undefined, [...items.keys()]);
+  return session(data, key, salt, revision);
 }
 /**
  * Load, authenticate and stage one attachment at a time. The existing vault stays
@@ -574,7 +685,8 @@ async function stageBackupCopy(
   validateData(incoming);
   const manifest = await encryptManifest(incoming, destination.key, destination.salt);
   const fileSizes = { ...current?.state.fileSizes };
-  const fileKeys = Object.fromEntries(Object.keys(fileSizes).map(id => [id, physicalKey(current!.state, id)]));
+  const remoteFiles = current?.state.remoteFiles ?? [];
+  const fileKeys = current ? localFileKeys(current.state, fileSizes, new Set(remoteFiles)) : {};
   const namespace = `stage:${crypto.randomUUID()}:`;
   for (const item of items.values()) fileSizes[fileIds.get(item.id)!] = item.storedSize;
   if (Object.keys(fileSizes).length > MAX_FILE_COUNT) throw new Error('Le nombre maximal de pièces jointes est atteint.');
@@ -592,7 +704,7 @@ async function stageBackupCopy(
       await stageObject(objectKey, bytes);
       fileKeys[id] = objectKey;
     }
-    const revision = await activateStagedVault(current?.state.revision, manifest, fileSizes, fileKeys, current?.guard);
+    const revision = await activateStagedVault(current?.state.revision, manifest, fileSizes, fileKeys, current?.guard, remoteFiles);
     return { incoming, revision, firstSpace: spaces[0].id };
   } catch (error) {
     await removeObjects(staged).catch(() => undefined);
@@ -617,12 +729,15 @@ export async function clearLocalVault(): Promise<void> {
   finally { db.close(); }
 }
 
-function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array, initialRevision: string): VaultSession {
+function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array, initialRevision: string, initialComposer?: ComposerState): VaultSession {
   let data: VaultData | null = structuredClone(initialData);
   let key: CryptoKey | null = initialKey;
   let revision = initialRevision;
   let serial: Promise<unknown> = Promise.resolve();
   let epoch = 0;
+  let remoteLoader: RemoteAttachmentLoader | undefined;
+  let remoteReads: Promise<unknown> = Promise.resolve();
+  const pendingFiles = new Map<string, Promise<{ bytes: Uint8Array; plaintext: Uint8Array<ArrayBuffer> }>>();
   function active(): { data: VaultData; key: CryptoKey; epoch: number } {
     if (!data || !key) throw new Error('Le coffre est verrouillé.');
     return { data, key, epoch };
@@ -638,13 +753,42 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
     if (state?.revision !== revision) throw conflict();
     return state;
   }
-  async function commit(manifest: Uint8Array, fileSizes: Record<string, number>, changes: Record<string, Uint8Array | undefined>, expectedEpoch: number) {
+  async function commit(manifest: Uint8Array, fileSizes: Record<string, number>, changes: Record<string, Uint8Array | undefined>, expectedEpoch: number, composer?: ComposerUpdate) {
     check(expectedEpoch);
-    const nextRevision = await updateStorage(revision, manifest, fileSizes, changes, () => check(expectedEpoch));
+    const nextRevision = await updateStorage(revision, manifest, fileSizes, changes, () => check(expectedEpoch), composer);
     check(expectedEpoch);
     revision = nextRevision;
   }
-  function persist(change: (data: VaultData) => VaultData): Promise<void> {
+  function readDraft(channelId: string, current: ReturnType<typeof active>): Promise<Draft> {
+    return readComposerRecord(draftPrefix + channelId, current.data, current.key).then(parseDraft);
+  }
+  function encodeDraft(channelId: string, draft: Draft, current: ReturnType<typeof active>): Promise<ComposerUpdate> {
+    return encodeComposer(draftPrefix + channelId, draft.text || draft.files.length ? draft : undefined, current.data, current.key);
+  }
+  function removeDraftAttachments(channelId: string, fileId?: string): Promise<void> {
+    return enqueue(async () => {
+      initialComposer = undefined;
+      const current = active();
+      const stored = await readDraft(channelId, current);
+      if (fileId && !stored.files.some(file => file.id === fileId)) return;
+      const next = fileId
+        ? { ...stored, files: stored.files.filter(file => file.id !== fileId) }
+        : emptyDraft();
+      const state = await storage(current.epoch);
+      const sizes = { ...state.fileSizes };
+      const changes: Record<string, undefined> = {};
+      const sent = references(current.data);
+      for (const file of stored.files) {
+        if (fileId && file.id !== fileId || sent.has(file.id) || !sizes[file.id]) continue;
+        delete sizes[file.id];
+        changes[file.id] = undefined;
+      }
+      const entry = await encodeDraft(channelId, next, current);
+      if (Object.keys(changes).length) await commit(state.manifest, sizes, changes, current.epoch, entry);
+      else await writeComposerRecord(entry, () => check(current.epoch));
+    });
+  }
+  function persist(change: (data: VaultData) => VaultData, sentDraft?: { channelId: string; draft: Draft }): Promise<void> {
     return enqueue(async () => {
       const current = active();
       const snapshot = structuredClone(change(structuredClone(current.data)));
@@ -654,22 +798,86 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
       ensureReferenceSizes(snapshot, state.fileSizes);
       const manifest = await encryptManifest(snapshot, current.key, salt); check(current.epoch);
       quotaSizes(snapshot, manifest, state.fileSizes);
-      await commit(manifest, state.fileSizes, {}, current.epoch);
+      let entry: ComposerUpdate | undefined;
+      if (sentDraft) {
+        initialComposer = undefined;
+        const stored = await readDraft(sentDraft.channelId, current);
+        const sentFiles = new Set(sentDraft.draft.files.map(file => file.id));
+        entry = await encodeDraft(sentDraft.channelId, {
+          text: stored.text === sentDraft.draft.text ? '' : stored.text,
+          files: stored.files.filter(file => !sentFiles.has(file.id)),
+        }, current);
+      }
+      await commit(manifest, state.fileSizes, {}, current.epoch, entry);
       data = snapshot;
     });
   }
-  function readFileBytes(input: Attachment) {
-    const item = structuredClone(input);
-    return enqueue(async () => {
+  function fetchRemote(item: Attachment, expectedEpoch: number) {
+    const previous = pendingFiles.get(item.id);
+    if (previous) return previous;
+    const load = remoteLoader;
+    if (!load) throw new Error('Reconnectez Google Drive pour ouvrir ce fichier.');
+    const checkDownload = () => {
+      check(expectedEpoch);
+      if (remoteLoader !== load) throw new Error('La connexion à Google Drive a changé. Réessayez.');
+    };
+    const job = remoteReads.then(async () => {
+      checkDownload();
+      const bytes = await load(item);
+      checkDownload();
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength !== item.storedSize)
+        throw new Error('Pièce jointe distante incomplète.');
+      const plaintext = await decryptFile(bytes, item.id, active().key);
+      if (plaintext.byteLength !== item.size) throw new Error('Pièce jointe distante endommagée.');
+      await enqueue(async () => {
+        checkDownload();
+        const current = active();
+        const state = await storage(expectedEpoch);
+        const wanted = references(current.data).get(item.id);
+        if (wanted?.storedSize !== item.storedSize || state.fileSizes[item.id] !== item.storedSize)
+          throw new Error('Cette pièce jointe n’est plus disponible.');
+        if (state.remoteFiles?.includes(item.id))
+          await commit(state.manifest, state.fileSizes, { [item.id]: bytes }, expectedEpoch);
+      });
+      checkDownload();
+      return { bytes, plaintext };
+    }).finally(() => {
+      if (pendingFiles.get(item.id) === job) pendingFiles.delete(item.id);
+    });
+    remoteReads = job.then(() => undefined, () => undefined);
+    pendingFiles.set(item.id, job);
+    return job;
+  }
+  async function readAttachment(input: Attachment | string, localOnly = false) {
+    const location = await enqueue(async () => {
       const current = active();
+      const item = typeof input === 'string' ? references(current.data).get(input) : input;
       if (!attachment(item)) throw new Error('Pièce jointe invalide.');
       const { state, bytes } = await readOneFile(item.id); check(current.epoch);
       if (state?.revision !== revision) throw conflict();
-      if (!bytes || bytes.byteLength !== item.storedSize) throw new Error('Pièce jointe manquante.');
-      const plaintext = await decryptFile(bytes, item.id, current.key); check(current.epoch);
-      if (plaintext.byteLength !== item.size) throw new Error('Pièce jointe endommagée.');
-      return plaintext;
+      if (bytes?.byteLength === item.storedSize) return { item, bytes, current };
+      if (localOnly || !state.remoteFiles?.includes(item.id) || state.fileSizes[item.id] !== item.storedSize)
+        throw new Error('Pièce jointe manquante.');
+      return { item, current };
     });
+    if (location.bytes) return { ...location, plaintext: undefined };
+    const { current, item } = location;
+    return { ...location, ...await fetchRemote(item, current.epoch) };
+  }
+  async function readFileBytes(input: Attachment) {
+    const { item, bytes, plaintext: fetched, current } = await readAttachment(structuredClone(input));
+    const plaintext = fetched ?? await decryptFile(bytes, item.id, current.key);
+    check(current.epoch);
+      if (plaintext.byteLength !== item.size) throw new Error('Pièce jointe endommagée.');
+    return plaintext;
+  }
+  async function cacheRemoteAttachments() {
+    const items = await enqueue(async () => {
+      const current = active();
+      const remote = new Set((await storage(current.epoch)).remoteFiles);
+      return [...references(current.data).values()].filter(item => remote.has(item.id));
+    });
+    for (const item of items) await readAttachment(item);
   }
   return {
     get data() { return structuredClone(active().data); },
@@ -677,70 +885,87 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
       const snapshot = structuredClone(nextData);
       return persist(() => snapshot);
     },
-    update(change) { return persist(change); },
+    update(change, sentDraft) { return persist(change, sentDraft); },
+    readComposer() {
+      return enqueue(async () => {
+        const current = active();
+        if (initialComposer) {
+          const result = initialComposer;
+          initialComposer = undefined;
+          return result;
+        }
+        const state = await storage(current.epoch);
+        return readStoredComposer(current.data, current.key, state);
+      });
+    },
+    saveSelection(selection) {
+      return enqueue(async () => {
+        initialComposer = undefined;
+        const current = active();
+        const entry = await encodeComposer(selectionKey, selection, current.data, current.key);
+        await writeComposerRecord(entry, () => check(current.epoch));
+      });
+    },
+    saveDraftText(channelId, text) {
+      return enqueue(async () => {
+        initialComposer = undefined;
+        const current = active();
+        if (!current.data.channels.some(channel => channel.id === channelId)) return;
+        const draft = await readDraft(channelId, current);
+        const entry = await encodeDraft(channelId, { ...draft, text }, current);
+        await writeComposerRecord(entry, () => check(current.epoch));
+      });
+    },
+    removeDraftFile(channelId, id) { return removeDraftAttachments(channelId, id); },
+    discardDraft(channelId) { return removeDraftAttachments(channelId); },
     snapshot() {
       return enqueue(async () => {
         const current = active(), state = await storage(current.epoch);
         return {data: structuredClone(current.data), manifest: copy(state.manifest), revision};
       });
     },
-    async mergeRemote(base, remote, load) {
+    mergeRemote(base, remote, availableRemotely) {
       const before = structuredClone(base), incoming = structuredClone(remote);
       validateData(incoming);
-      const start = active();
-      if (incoming.id !== start.data.id || incoming.createdAt !== start.data.createdAt) throw new Error('Ces notes appartiennent à un autre coffre.');
-      const staged = new Map<string, {key: string; size: number}>();
-      const namespace = `merge:${crypto.randomUUID()}:`;
-      const keep = new Set<string>();
-      class MissingRemoteFile extends Error {}
-      try {
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const state = await readState(); check(start.epoch);
-          const missing = [...references(incoming).values()].filter(item =>
-            state?.fileSizes[item.id] !== item.storedSize && !staged.has(item.id));
-          await transferAttachments(missing, async item => {
-            const bytes = await load(structuredClone(item)); check(start.epoch);
-            if (!(bytes instanceof Uint8Array) || bytes.byteLength !== item.storedSize) throw new Error('Pièce jointe distante incomplète.');
-            const plaintext = await decryptFile(bytes, item.id, start.key); check(start.epoch);
-            if (plaintext.byteLength !== item.size) throw new Error('Pièce jointe distante endommagée.');
-            const objectKey = namespace + item.id;
-            staged.set(item.id, {key: objectKey, size: bytes.byteLength});
-            await stageObject(objectKey, copy(bytes)); check(start.epoch);
-          });
-          try {
-            await enqueue(async () => {
-              check(start.epoch);
-              const current = active(), state = await storage(current.epoch);
-              const merged = mergeVault(before, current.data, incoming);
-              validateData(merged);
-              // Preserve local draft files while incoming files are downloaded outside this queue.
-              const sizes = {...state.fileSizes};
-              const keys = Object.fromEntries(Object.keys(sizes).map(id => [id, physicalKey(state, id)]));
-              const used = new Set<string>();
-              const mergedFiles = references(merged);
-              for (const id of references(current.data).keys()) if (!mergedFiles.has(id)) { delete sizes[id]; delete keys[id]; }
-              for (const item of mergedFiles.values()) {
-                if (sizes[item.id] === item.storedSize) continue;
-                const downloaded = staged.get(item.id);
-                if (!downloaded) throw new MissingRemoteFile();
-                sizes[item.id] = downloaded.size; keys[item.id] = downloaded.key; used.add(downloaded.key);
-              }
-              const manifest = await encryptManifest(merged, current.key, salt); check(current.epoch);
-              quotaSizes(merged, manifest, sizes);
-              revision = await activateStagedVault(revision, manifest, sizes, keys, () => check(current.epoch));
-              data = merged;
-              for (const key of used) keep.add(key);
-            });
-            return;
-          } catch (error) { if (!(error instanceof MissingRemoteFile) || attempt === 2) throw error; }
-        }
-      } finally {
-        await removeObjects([...staged.values()].map(item => item.key).filter(key => !keep.has(key))).catch(() => undefined);
-      }
-    },
-    addFile(file) {
       return enqueue(async () => {
         const current = active();
+        if (incoming.id !== current.data.id || incoming.createdAt !== current.data.createdAt)
+          throw new Error('Ces notes appartiennent à un autre coffre.');
+        const state = await storage(current.epoch);
+        const merged = mergeVault(before, current.data, incoming);
+        validateData(merged);
+        const sizes = { ...state.fileSizes };
+        const remoteFiles = new Set(state.remoteFiles);
+        const mergedFiles = references(merged);
+        for (const id of references(current.data).keys()) {
+          if (mergedFiles.has(id)) continue;
+          delete sizes[id];
+          remoteFiles.delete(id);
+        }
+        for (const item of mergedFiles.values()) {
+          if (sizes[item.id] === item.storedSize) continue;
+          if (!availableRemotely(item)) throw new Error('Une pièce jointe manque ou existe en double sur Drive.');
+          sizes[item.id] = item.storedSize;
+          remoteFiles.add(item.id);
+        }
+        if (Object.keys(sizes).length > MAX_FILE_COUNT) throw new Error('Le nombre maximal de pièces jointes est atteint.');
+        const manifest = await encryptManifest(merged, current.key, salt); check(current.epoch);
+        quotaSizes(merged, manifest, sizes);
+        const keys = localFileKeys(state, sizes, remoteFiles);
+        revision = await activateStagedVault(revision, manifest, sizes, keys, () => check(current.epoch), [...remoteFiles]);
+        data = merged;
+      });
+    },
+    setRemoteAttachmentLoader(load) {
+      if (remoteLoader === load) return;
+      remoteLoader = load;
+      pendingFiles.clear();
+    },
+    cacheRemoteAttachments,
+    addFile(file, draftChannel) {
+      return enqueue(async () => {
+        const current = active();
+        if (draftChannel && !current.data.channels.some(channel => channel.id === draftChannel)) throw new Error('Ce salon n’existe plus.');
         if (!file || !number(file.size) || !text(file.name, 1024, false) || !text(file.type, 255)) throw new Error('Pièce jointe invalide.');
         const state = await storage(current.epoch);
         if (Object.keys(state.fileSizes).length >= MAX_FILE_COUNT) throw new Error('Le nombre maximal de pièces jointes est atteint.');
@@ -752,8 +977,16 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
         const bytes = await encryptFile(plaintext, id, current.key); check(current.epoch);
         const fileSizes = { ...state.fileSizes, [id]: bytes.byteLength };
         quotaSizes(current.data, state.manifest, fileSizes);
-        await commit(state.manifest, fileSizes, { [id]: bytes }, current.epoch);
-        return { id, name: file.name, mime: file.type || 'application/octet-stream', size: file.size, storedSize: bytes.byteLength };
+        const item = { id, name: file.name, mime: file.type || 'application/octet-stream', size: file.size, storedSize: bytes.byteLength };
+        let entry: ComposerUpdate | undefined;
+        if (draftChannel) {
+          initialComposer = undefined;
+          const draft = await readDraft(draftChannel, current);
+          if (draft.files.length >= MAX_ATTACHMENTS_PER_MESSAGE) throw new Error('Ce message contient déjà le nombre maximal de pièces jointes.');
+          entry = await encodeDraft(draftChannel, { ...draft, files: [...draft.files, item] }, current);
+        }
+        await commit(state.manifest, fileSizes, { [id]: bytes }, current.epoch, entry);
+        return item;
       });
     },
     async readFile(input) {
@@ -780,15 +1013,8 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
         return copy(state.manifest);
       });
     },
-    readEncryptedFile(id) {
-      return enqueue(async () => {
-        const current = active();
-        if (!uuid(id) || !references(current.data).has(id)) throw new Error('Pièce jointe inconnue.');
-        const { state, bytes } = await readOneFile(id); check(current.epoch);
-        if (state?.revision !== revision) throw conflict();
-        if (!bytes) throw new Error('Pièce jointe manquante.');
-        return copy(bytes);
-      });
+    async readEncryptedFile(id, localOnly) {
+      return copy((await readAttachment(id, localOnly)).bytes);
     },
     appendBackup(bundle, secret) {
       return enqueue(async () => {
@@ -805,7 +1031,8 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
         return next.firstSpace;
       });
     },
-    exportBundle() {
+    async exportBundle() {
+      await cacheRemoteAttachments();
       return enqueue(async () => {
         const current = active();
         const { state, files } = await readStorage(); check(current.epoch);
@@ -828,6 +1055,6 @@ function session(initialData: VaultData, initialKey: CryptoKey, salt: Uint8Array
         return state.manifest.byteLength + Object.values(state.fileSizes).reduce((sum, size) => sum + size, 0);
       });
     },
-    lock() { epoch += 1; key = null; data = null; },
+    lock() { epoch += 1; key = null; data = null; remoteLoader = undefined; pendingFiles.clear(); },
   };
 }

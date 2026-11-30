@@ -1,6 +1,6 @@
 [package]
 name = "notes"
-version = "0.4.10"
+version = "0.4.11"
 description = "Un espace personnel chiffré, organisé en salons"
 authors = ["Notes contributors"]
 edition = "2021"

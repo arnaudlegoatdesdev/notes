@@ -75,6 +75,7 @@ export default function AttachmentImage({
   const [visible, setVisible] = useState(false);
   const [url, setUrl] = useState("");
   const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     const element = holder.current;
     if (!element) return;
@@ -113,7 +114,13 @@ export default function AttachmentImage({
       if (resource) URL.revokeObjectURL(resource);
       setUrl("");
     };
-  }, [visible, attachment.id, load]);
+  }, [visible, attachment.id, load, retry]);
+  useEffect(() => {
+    if (!visible || !failed) return;
+    const recover = () => setRetry(previous => previous + 1);
+    window.addEventListener("online", recover);
+    return () => window.removeEventListener("online", recover);
+  }, [visible, failed]);
   const content = (
     <span
       ref={holder}

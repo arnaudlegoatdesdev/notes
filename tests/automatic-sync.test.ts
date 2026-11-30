@@ -20,6 +20,7 @@ import {
   readCloudAccess,
 } from "../src/access";
 import {
+  bindDriveAttachments,
   findHeads,
   history,
   commonAncestor,
@@ -257,6 +258,50 @@ describe("concurrent PC and phone updates", () => {
     const remote = await inspectManifest(key, await cloud.read(head.file.id));
     expect(remote.messages[0].attachments).toEqual(attachments);
   });
+  it("opens a new device from metadata, authenticates on-demand files, and caches them for offline use", async () => {
+    const {session, key, cloud} = await setup();
+    const photo = await session.addFile(new File(["une photo"], "photo.png", {type: "image/png"}));
+    const document = await session.addFile(new File(["un document"], "texte.txt", {type: "text/plain"}));
+    await session.update(data => ({...data, messages: [{...note(data, "Mes fichiers"), attachments: [photo, document]}]}));
+    await syncVault(cloud, session, key, owner);
+    const findBlob = (id: string) => [...cloud.files].find(([, file]) => file.name === `blob-${id}.flion`)![0];
+    const photoId = findBlob(photo.id), documentId = findBlob(document.id);
+    const read = vi.spyOn(cloud, "read");
+    session.lock();
+    await clearLocalVault();
+    writeSyncState(null);
+
+    const phone = await openCloudVault(cloud, key, owner);
+    expect(phone.data.messages[0].text).toBe("Mes fichiers");
+    expect(read).not.toHaveBeenCalledWith(photoId, photo.storedSize);
+    expect(read).not.toHaveBeenCalledWith(documentId, document.storedSize);
+
+    const damaged = cloud.files.get(documentId)!;
+    damaged.bytes[36] ^= 1;
+    await expect(phone.readFile(document)).rejects.toThrow();
+    await expect(phone.readEncryptedFile(document.id, true)).rejects.toThrow("manquante");
+    damaged.bytes[36] ^= 1;
+    await phone.update(data => ({...data, messages: [...data.messages, note(data, "Sans attendre les téléchargements")]}));
+    const pictures = await Promise.all([phone.readFile(photo), phone.readFile(photo)]);
+    expect(await pictures[0].text()).toBe("une photo");
+    expect(read.mock.calls.filter(([id]) => id === photoId)).toHaveLength(1);
+    phone.lock();
+
+    const offline = await unlockVault(key);
+    expect(await (await offline.readFile(photo)).text()).toBe("une photo");
+    await expect(offline.readFile(document)).rejects.toThrow("Reconnectez Google Drive");
+    const stranger = new Drive();
+    stranger.account = "b@example.com";
+    const strangerRead = vi.spyOn(stranger, "read");
+    bindDriveAttachments(offline, stranger);
+    await expect(offline.readFile(document)).rejects.toThrow("compte Drive d’origine");
+    expect(strangerRead).not.toHaveBeenCalled();
+    bindDriveAttachments(offline, cloud);
+    await offline.cacheRemoteAttachments();
+    bindDriveAttachments(offline, null);
+    expect(await (await offline.readFile(document)).text()).toBe("un document");
+    expect(Object.keys((await offline.exportBundle()).files).sort()).toEqual([photo.id, document.id].sort());
+  });
   it("keeps rapid writes and photo preparation independent of an in-flight upload", async () => {
     const {session, key, cloud} = await setup();
     const image = await session.addFile(new File(["photo"], "photo.png", {type: "image/png"}));
@@ -291,7 +336,7 @@ describe("concurrent PC and phone updates", () => {
     await syncVault(cloud, session, key, owner);
     expect(create).not.toHaveBeenCalled();
   });
-  it("rebases a slow remote photo download onto new local edits and preserves unsent draft files", async () => {
+  it("rebases a slow remote manifest download onto new local edits and preserves unsent draft files", async () => {
     const {session, key, cloud, root} = await setup();
     const original = note(session.data, "À supprimer pendant le téléchargement");
     await session.update(d => ({...d, messages: [original]}));
@@ -306,11 +351,11 @@ describe("concurrent PC and phone updates", () => {
     await session.save(base);
     await session.removeFile(image.id);
     const blob = cloud.add(`blob-${image.id}.flion`, bytes);
-    cloud.add(`n-${crypto.randomUUID()}--${head}.notes`, await sealManifest(key, remote));
+    const snapshot = cloud.add(`n-${crypto.randomUUID()}--${head}.notes`, await sealManifest(key, remote));
     let entered!: () => void, release!: () => void;
     const waiting = new Promise<void>(r => {entered = r;}), gate = new Promise<void>(r => {release = r;});
     const read = cloud.read.bind(cloud);
-    vi.spyOn(cloud, "read").mockImplementation(async id => {if (id === blob) {entered(); await gate;} return read(id);});
+    const reads = vi.spyOn(cloud, "read").mockImplementation(async id => {if (id === snapshot) {entered(); await gate;} return read(id);});
     const downloading = syncVault(cloud, session, key, owner);
     await waiting;
     const draft = await session.addFile(new File(["brouillon local"], "draft.txt"));
@@ -319,6 +364,7 @@ describe("concurrent PC and phone updates", () => {
     const merged = await downloading;
     expect(merged.session).toBe(session);
     expect(session.data.messages.map(m => m.text).sort()).toEqual(["Depuis le téléphone", "Écrit pendant le téléchargement"]);
+    expect(reads.mock.calls.some(([id]) => id === blob)).toBe(false);
     expect(await (await session.readFile(draft)).text()).toBe("brouillon local");
     expect(await (await session.readFile(image)).text()).toBe("photo distante");
     expect(readSyncState()?.dirty).toBe(true);

@@ -17,6 +17,7 @@ export default function TextAttachment({ attachment, load, onDownload }: {
   const [visible, setVisible] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
   const [truncated, setTruncated] = useState(false);
   const holder = useRef<HTMLDivElement>(null);
   const panelId = useId();
@@ -41,7 +42,13 @@ export default function TextAttachment({ attachment, load, onDownload }: {
       if (!canceled) { setText(content); setTruncated(blob.size > MAX_TEXT_PREVIEW_BYTES); }
     })().catch((e) => { if (!canceled) setError(e instanceof Error ? e.message : "Aperçu indisponible."); });
     return () => { canceled = true; };
-  }, [expanded, visible, attachment, load, text]);
+  }, [expanded, visible, attachment, load, text, retry]);
+  useEffect(() => {
+    if (!expanded || !visible || !error) return;
+    const recover = () => setRetry(previous => previous + 1);
+    window.addEventListener("online", recover);
+    return () => window.removeEventListener("online", recover);
+  }, [expanded, visible, error]);
   const body = useMemo(() => text === null ? null : markdown && !source ? (
     <Suspense fallback={<div className="text-preview-status"><LoaderCircle size={19} className="spin" />Chargement</div>}>
       <FormattedMarkdown text={text} />

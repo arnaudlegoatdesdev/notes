@@ -41,3 +41,12 @@ La version 0.1.1 conserve l’identifiant interne et le format des coffres. L’
 Déclenchez le workflow `macOS` avec `gh workflow run macos.yml`. Il teste le Trousseau, compile les deux architectures, vérifie la signature du bundle et fournit l’artifact `notes-macos` avec le DMG, l’archive de mise à jour signée et `latest-macos.json`. Les variables Google et la clé Tauri sont les mêmes que pour Windows.
 
 Après vérification, ajoutez uniquement ces nouveaux fichiers à la release de même version. Ne remplacez pas `latest.json` ni l’installeur Windows. Le tag `mac-v0.3.2` identifie les sources du premier binaire Mac, et ne déclenche pas le workflow Windows. La notarisation future nécessite un certificat Apple Developer ID et sa configuration de distribution ; elle n’est pas activée pour cette compilation.
+
+## Vérifications sur les appareils
+
+Utilisez un coffre de test avec deux salons et une connexion Drive. Notez les appareils et les versions réellement vérifiés.
+
+- **Applications Windows et macOS** — Collez une vraie capture d’écran dans un brouillon déjà commencé. Vérifiez que la vignette apparaît, que le texte reste et qu’un seul message est envoyé. Essayez aussi un dépôt de fichier et un collage de texte.
+- **Safari sur iPhone et Chrome sur Android** — Écrivez deux lignes avec la touche Retour, joignez une photo et changez de salon. Rechargez le site, retrouvez le brouillon et envoyez-le avec le bouton. Vérifiez que le clavier ne masque pas la saisie.
+- **Toutes les plateformes** — Depuis l’onglet Fichiers, recherchez une note sans pièce jointe et ouvrez le résultat à son emplacement exact. Remontez dans l’historique et vérifiez qu’un message synchronisé ne déplace pas la lecture.
+- **Drive** — Envoyez une note hors ligne, fermez et rouvrez Notes. Vérifiez que la note reste visible et que les commandes répondent pendant la reconnexion. Vérifiez ensuite que la note apparaît sur le deuxième appareil et qu’une pièce jointe s’ouvre après téléchargement.

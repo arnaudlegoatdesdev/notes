@@ -31,6 +31,7 @@ import {
 } from "../src/access";
 import { syncVault, writeSyncState, readSyncState } from "../src/sync-v2";
 import { packSession } from "../src/archive";
+const testPlatform = vi.hoisted(() => ({ desktop: false }));
 const user = {
   id: "google-flow-person",
   name: "Test",
@@ -57,10 +58,11 @@ vi.mock("../src/cloud/google", async (original) => ({
   forgetGoogleGrant: vi.fn(),
 }));
 vi.mock("../src/desktop", () => ({
-  isDesktop: false,
+  get isDesktop() { return testPlatform.desktop; },
   checkForUpdate: vi.fn(async () => null),
 }));
 beforeEach(async () => {
+  testPlatform.desktop = false;
   vi.stubGlobal("crypto", webcrypto);
   vi.stubGlobal("Uint8Array", runInThisContext("Uint8Array"));
   selectVaultAccount(user.id);
@@ -109,7 +111,12 @@ describe("Notes account and empty workspace flow", () => {
     expect(connectCloud).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("opens a saved vault without waiting for Drive (local-only URL: %s)", async (withoutDrive) => {
+  it.each([
+    { desktop: false, withoutDrive: false },
+    { desktop: false, withoutDrive: true },
+    { desktop: true, withoutDrive: false },
+  ])("opens a saved vault before Drive on platform $desktop (local-only: $withoutDrive)", async ({ desktop, withoutDrive }) => {
+    testPlatform.desktop = desktop;
     const data = createData();
     data.owner = {provider:"google", subject:user.id};
     data.channels.push({id:crypto.randomUUID(), name:"Personnel", description:"", icon:"hash"});
@@ -119,7 +126,7 @@ describe("Notes account and empty workspace flow", () => {
     session.lock();
     rememberStorage(user.id, "drive");
     vi.mocked(restoreGoogleSession).mockResolvedValue(user);
-    vi.mocked(driveGrant).mockReturnValue({accessToken:"cached", expiresIn:3600});
+    if (!desktop) vi.mocked(driveGrant).mockReturnValue({accessToken:"cached", expiresIn:3600});
     vi.mocked(connectCloud).mockImplementation(() => new Promise(() => {}));
     if (withoutDrive) window.history.replaceState(null, "", "/?sans-drive=1");
     render(<App />);
@@ -136,6 +143,35 @@ describe("Notes account and empty workspace flow", () => {
     expect(connectCloud).toHaveBeenCalledTimes(withoutDrive ? 0 : 1);
     expect(localStorage.getItem(`notes.storage.${user.id}`)).toBe("drive");
   });
+  it("finds text from Files and Pins and focuses the exact note in its channel", async () => {
+    const data = createData();
+    data.owner = { provider: "google", subject: user.id };
+    const general = { id: crypto.randomUUID(), name: "Général", description: "", icon: "hash" as const };
+    const travel = { ...general, id: crypto.randomUUID(), name: "Voyage" };
+    data.channels.push(general, travel);
+    const noteId = crypto.randomUUID();
+    data.messages.push({
+      id: noteId, channelId: travel.id, text: "Billet pour Namur", attachments: [],
+      createdAt: new Date().toISOString(), pinned: false,
+    });
+    const record = makeAccess(user.id, data.id);
+    await saveAccess(record);
+    (await createVault(keyBytes(record), data)).lock();
+    rememberStorage(user.id, "local");
+    vi.mocked(restoreGoogleSession).mockResolvedValue(user);
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Écrire dans Général" });
+    for (const tab of ["Fichiers", "Messages épinglés"]) {
+      fireEvent.click(screen.getByRole("button", { name: tab }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Rechercher dans mon espace" }), { target: { value: "Namur" } });
+      expect(within(screen.getByRole("region", { name: "Résultats de recherche" })).getByText("Billet pour Namur")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "#Voyage" }));
+      expect(screen.getByRole("textbox", { name: "Écrire dans Voyage" })).toBeTruthy();
+      expect(document.activeElement?.id).toBe(`note-${noteId}`);
+      expect(document.activeElement?.classList.contains("chat-jump-highlight")).toBe(true);
+    }
+  });
+
   it.each([false, true])("copies a 0.4.6 backup to another Google account (existing destination: %s)", async (existing) => {
     vi.stubGlobal("Blob", NodeBlob);
     const source = {id:"original-google-account", email:"source@example.test"};
@@ -203,6 +239,44 @@ describe("Notes account and empty workspace flow", () => {
     expect((await inspectManifest(keyBytes(sourceAccess), (await localManifest())!)).messages[0]).toEqual(entry);
     await clearLocalVault();
     selectVaultAccount(user.id);
+  });
+
+  it("lets a phone user add a line and send explicitly, and returns focus from the channel drawer", async () => {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query === "(max-width: 760px)" || query === "(pointer: coarse)",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })));
+    const initial = createData();
+    initial.owner = {provider: "google", subject: user.id};
+    initial.channels.push({id: crypto.randomUUID(), spaceId: initial.id, name: "Personnel", description: "", icon: "hash"});
+    const record = makeAccess(user.id, initial.id);
+    await saveAccess(record);
+    (await createVault(keyBytes(record), initial)).lock();
+    rememberStorage(user.id, "local");
+    vi.mocked(restoreGoogleSession).mockResolvedValue(user);
+    render(<App/>);
+
+    const composer = await screen.findByRole("textbox", {name: "Écrire dans Personnel"});
+    const open = screen.getByRole("button", {name: "Ouvrir les salons"});
+    const sidebar = screen.getByRole("complementary", {name: "Salons"});
+    expect(sidebar.hasAttribute("inert")).toBe(true);
+    fireEvent.click(open);
+    expect(screen.getByRole("dialog", {name: "Salons"})).toBe(sidebar);
+    expect(document.activeElement).toBe(screen.getByRole("button", {name: "Fermer les salons"}));
+    fireEvent.keyDown(document.activeElement!, {key: "Escape"});
+    expect(document.activeElement).toBe(open);
+    expect(sidebar.hasAttribute("inert")).toBe(true);
+
+    fireEvent.change(composer, {target: {value: "Première ligne"}});
+    expect(fireEvent.keyDown(composer, {key: "Enter"})).toBe(true);
+    expect((await inspectManifest(keyBytes(record), (await localManifest())!)).messages).toHaveLength(0);
+    fireEvent.change(composer, {target: {value: "Première ligne\nDeuxième ligne"}});
+    fireEvent.click(screen.getByRole("button", {name: "Envoyer le message"}));
+    await waitFor(async () => {
+      const saved = await inspectManifest(keyBytes(record), (await localManifest())!);
+      expect(saved.messages[0]?.text).toBe("Première ligne\nDeuxième ligne");
+    });
   });
 
   it("attaches a pasted image without losing the draft, sends it once, and leaves text paste alone", async () => {
@@ -366,15 +440,15 @@ describe("Notes account and empty workspace flow", () => {
     vi.mocked(restoreGoogleSession).mockResolvedValue(user);
     vi.mocked(connectCloud).mockResolvedValue(conn);
     const {container} = render(<App />);
-    fireEvent.click(await screen.findByRole("button", {name: "Envoi en attente"}));
-    await screen.findByRole("button", {name: "À jour sur le cloud"}, {timeout: 3000});
+    fireEvent.click(await screen.findByRole("button", {name: /Enregistré ici.*Envoi en attente/}));
+    await screen.findByRole("button", {name: "À jour sur Drive"}, {timeout: 3000});
     const send = (text: string) => {
       fireEvent.change(screen.getByRole("textbox", {name: "Écrire dans Personnel"}), {target: {value: text}});
       fireEvent.click(screen.getByRole("button", {name: "Envoyer le message"}));
     };
     pause = true;
     send("Premier message");
-    fireEvent.click(await screen.findByRole("button", {name: "Envoi en attente"}));
+    fireEvent.click(await screen.findByRole("button", {name: /Enregistré ici.*Envoi en attente/}));
     await waiting;
     try {
       send("Deuxième message");
@@ -419,9 +493,9 @@ describe("Notes account and empty workspace flow", () => {
       expect(leaving.defaultPrevented).toBe(true);
       expect(container.querySelector(".composer textarea")?.textContent).toBe("");
     } finally { pause = false; release(); }
-    await screen.findByRole("button", {name: "Envoi en attente"});
-    fireEvent.click(screen.getByRole("button", {name: "Envoi en attente"}));
-    await screen.findByRole("button", {name: "À jour sur le cloud"});
+    await screen.findByRole("button", {name: /Enregistré ici.*Envoi en attente/});
+    fireEvent.click(screen.getByRole("button", {name: /Enregistré ici.*Envoi en attente/}));
+    await screen.findByRole("button", {name: "À jour sur Drive"});
     expect(readSyncState()?.dirty).toBe(false);
     const leaving = new Event("beforeunload", {cancelable: true});
     window.dispatchEvent(leaving);
@@ -487,6 +561,10 @@ describe("Notes account and empty workspace flow", () => {
     render(<App />);
     await screen.findByRole("heading", {name: "Personnel", level: 1});
     fireEvent.change(screen.getByRole("textbox", {name: "Écrire dans Personnel"}), {target: {value: "Brouillon personnel"}});
+    const image = new NodeFile(["draft attachment"], "photo-brouillon.png", { type: "image/png" });
+    fireEvent.paste(screen.getByRole("textbox", {name: "Écrire dans Personnel"}), {clipboardData: {items: [], files: [image]}});
+    await screen.findByRole("button", {name: "Retirer photo-brouillon.png"});
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", {name: "Ajouter des fichiers"}).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", {name: "Créer un espace"}));
     fireEvent.change(screen.getByLabelText("Nom de l’espace"), {target: {value: "Travail"}});
     fireEvent.click(screen.getByRole("button", {name: "Créer l’espace"}));
@@ -513,13 +591,17 @@ describe("Notes account and empty workspace flow", () => {
     });
     cleanup();
     render(<App />);
-    await screen.findByRole("heading", {name: "Créez votre premier salon"});
+    await screen.findByRole("heading", {name: "Personnel", level: 1});
+    expect(screen.getByRole("button", {name: "Ouvrir l’espace Travail"}).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", {name: "Écrire dans Personnel"}).value).toBe("Brouillon personnel");
+    expect(screen.getByRole("button", {name: "Retirer photo-brouillon.png"})).toBeTruthy();
     fireEvent.click(screen.getByRole("button", {name: "Changer d’espace"}));
     fireEvent.click(screen.getByRole("button", {name: "Modifier l’espace Travail"}));
     fireEvent.change(screen.getByLabelText("Nom de l’espace"), {target: {value: "Projets"}});
     fireEvent.click(screen.getByRole("button", {name: "Illustration heart"}));
     fireEvent.click(screen.getByRole("button", {name: "Enregistrer"}));
-    await screen.findByRole("heading", {name: "Personnel", level: 1});
+    await screen.findByRole("button", {name: "Ouvrir l’espace Projets"});
+    expect(screen.getByRole("heading", {name: "Personnel", level: 1})).toBeTruthy();
     expect(document.documentElement.dataset.theme).toBe("onyx");
     expect((await unlockVault(keyBytes(record))).data.spaces!.find((s) => s.name === "Projets")?.icon).toBe("heart");
     fireEvent.click(screen.getByRole("button", {name: "Changer d’espace"}));

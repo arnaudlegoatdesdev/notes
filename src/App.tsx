@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -22,6 +23,7 @@ import {
   ChevronDown,
   ChevronRight,
   ArrowUp,
+  ArrowDown,
   X,
   Menu,
   LockKeyhole,
@@ -87,6 +89,7 @@ import {
   type CloudQuota,
 } from "./cloud";
 import {
+  bindDriveAttachments,
   markDirty,
   openCloudVault,
   readSyncState,
@@ -105,6 +108,7 @@ import MessageLinks from "./components/MessageLinks";
 import { clearLinkPreviewCache, messageLinkParts, previewUrls } from "./link-previews";
 import AutoGrowTextarea from "./components/AutoGrowTextarea";
 import { continuesMessageGroup } from "./message-layout";
+import { useChatScroll } from "./chat-scroll";
 import SortableChannels from "./components/SortableChannels";
 import TextAttachment from "./components/TextAttachment";
 import { textPreviewKind } from "./text-preview";
@@ -116,7 +120,7 @@ import ProfileAvatar from "./components/ProfileAvatar";
 import {useChatFileDrop, readNativeDroppedFile} from "./file-drop";
 import {clipboardImages} from "./clipboard-images";
 import { saveAttachment, type DownloadProgress } from "./attachment-download";
-import { useMobileViewport } from "./mobile-viewport";
+import { useMobileDrawer, useMobileViewport } from "./mobile-viewport";
 import { selectTheme, visibleTheme } from "./core/themes";
 import ThemeChooser from "./components/ThemeChooser";
 import { BackupExport, BackupImport, type BackupProtection } from "./components/BackupPanels";
@@ -287,6 +291,8 @@ export default function App() {
   const session = useRef<VaultSession | null>(null);
   const access = useRef<AccessRecord | null>(null);
   const syncDone = useRef<Promise<void> | null>(null);
+  const lastCloudQuota = useRef(new WeakMap<CloudConnection, number>());
+  const syncRetries = useRef(new WeakMap<CloudConnection, { failures: number; after: number }>());
   const localDone = useRef<Promise<void> | null>(null);
   const lastSyncError = useRef<Error | null>(null);
   const [identity, setIdentity] = useState<GoogleUser | null>(null);
@@ -298,11 +304,14 @@ export default function App() {
   const [spaceEdit, setSpaceEdit] = useState<Space | null>(null);
   const [view, setView] = useState<"messages" | "files" | "pins">("messages");
   const [drawer, setDrawer] = useState(false),
-    [query, setQuery] = useState(""),
-    [draft, setDraft] = useState("");
+    [query, setQuery] = useState("");
+  const [draftTextByChannel, setDraftTextByChannel] = useState<Record<string, string>>({});
+  const draftWrites = useRef(new Set<Promise<void>>());
+  const lastSavedSelection = useRef("");
+  const [draftWriteCount, setDraftWriteCount] = useState(0);
   const [queuedByChannel, setQueuedByChannel] = useState<Record<string, Attachment[]>>({});
   const [preparingFiles, setPreparingFiles] = useState<{ done: number; total: number } | null>(null);
-  const composers = useRef(new Map<string, string>());
+  const mobileDrawer = useMobileDrawer(drawer);
   const previewQueue = useRef(new Map<string, Map<string, LinkPreview>>());
   const [previewRevision, setPreviewRevision] = useState(0);
   const queuePreview = useCallback((id: string, preview: LinkPreview) => {
@@ -324,6 +333,9 @@ export default function App() {
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
   const [downloading, setDownloading] = useState<{ name: string; progress: DownloadProgress } | null>(null);
+  const downloadDone = useRef<Promise<void> | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState<string | null>(null);
+  const activePreview = useRef<symbol | null>(null);
   useEffect(() => handleNativeLinks(setNotice), []);
   useEffect(() => {
     if (!identity || identity.picture || busy) return;
@@ -421,8 +433,7 @@ export default function App() {
   const [gallery, setGallery] = useState<{ url: string; attachment: Attachment } | null>(
     null,
   );
-  const end = useRef<HTMLDivElement>(null),
-    searchInput = useRef<HTMLInputElement>(null),
+  const searchInput = useRef<HTMLInputElement>(null),
     input = useRef<HTMLInputElement>(null);
   const syncBlock = useRef(false);
   syncBlock.current = modal === "onboarding" || modal === "import";
@@ -431,9 +442,34 @@ export default function App() {
   const spaces = spacesOf(data);
   const space = spaces.find((s) => s.id === activeSpace) || spaces[0];
   const spaceChannels = channelsInSpace(data, space.id);
-  const spaceChannelIds = new Set(spaceChannels.map((c) => c.id));
   const channel = spaceChannels.find((c) => c.id === active) || spaceChannels[0];
+  useEffect(() => {
+    activePreview.current = null;
+    setLoadingPreview(null);
+  }, [identity?.id, channel?.id, view]);
+  const draft = draftTextByChannel[channel?.id] || "";
   const queued = queuedByChannel[channel?.id] || [];
+  const trackDraftWrite = useCallback((operation: Promise<void>) => {
+    const pending = operation.catch(() => {
+      setNotice("Impossible d’enregistrer le brouillon sur cet appareil.");
+    }).finally(() => {
+      draftWrites.current.delete(pending);
+      setDraftWriteCount(draftWrites.current.size);
+    });
+    draftWrites.current.add(pending);
+    setDraftWriteCount(draftWrites.current.size);
+  }, []);
+  const setDraft = (text: string) => {
+    const current = session.current;
+    if (!channel || !current) return;
+    const channelId = channel.id;
+    setDraftTextByChannel(all => ({ ...all, [channelId]: text }));
+    trackDraftWrite(current.saveDraftText(channelId, text));
+  };
+  const clearDraft = (channelId: string) => {
+    setDraftTextByChannel(({ [channelId]: _discarded, ...remaining }) => remaining);
+    setQueuedByChannel(({ [channelId]: _discarded, ...remaining }) => remaining);
+  };
   const ChannelIcon = icons[channel?.icon || "hash"];
   const percent = Math.min(
     100,
@@ -456,20 +492,32 @@ export default function App() {
       await s.save({...s.data, version: 2});
       markDirty();
     }
+    const restored = await s.readComposer().catch(() => {
+      setNotice("Impossible de retrouver les brouillons sur cet appareil.");
+      return null;
+    });
     if (session.current && session.current !== s) session.current.lock();
     session.current = s;
-    composers.current.clear();
     if (record) access.current = record;
-    setData(s.data);
+    const current = s.data;
+    const availableSpaces = spacesOf(current);
+    const rememberedChannel = current.channels.find(item => item.id === restored?.selection?.channelId);
+    const rememberedSpace = rememberedChannel ? spaceOfChannel(current, rememberedChannel) : restored?.selection?.spaceId;
+    const lastSpace = availableSpaces.find(item => item.id === rememberedSpace) || availableSpaces[0];
+    const availableChannels = channelsInSpace(current, lastSpace.id);
+    const lastChannel = rememberedChannel || availableChannels[0];
+    lastSavedSelection.current = `${lastSpace.id}:${lastChannel?.id || ""}`;
+    const drafts = Object.entries(restored?.drafts || {});
+    setData(current);
+    setActiveSpace(lastSpace.id);
+    setActive(lastChannel?.id || "");
+    setDraftTextByChannel(Object.fromEntries(drafts.map(([id, entry]) => [id, entry.text])));
+    setQueuedByChannel(Object.fromEntries(drafts.map(([id, entry]) => [id, entry.files])));
     setMode("vault");
     setUsed(0);
     void s.usedBytes().then(value => {
       if (session.current === s) setUsed(value);
     }).catch(() => undefined);
-    setActiveSpace(spacesOf(s.data)[0].id);
-    setActive(s.data.channels[0]?.id || "");
-    setQueuedByChannel({});
-    setDraft("");
   };
   useEffect(() => {
     if (isDesktop || mode !== "loading") return;
@@ -526,10 +574,21 @@ export default function App() {
     setActiveSpace(space.id);
   }, [data.channels, data.spaces, space.id]);
   useEffect(() => {
+    if (mode !== "vault" || !session.current) return;
+    const channelId = channel?.id || "";
+    const key = `${space.id}:${channelId}`;
+    if (lastSavedSelection.current === key) return;
+    lastSavedSelection.current = key;
+    trackDraftWrite(session.current.saveSelection({ spaceId: space.id, channelId }));
+  }, [mode, data.id, space.id, channel?.id, trackDraftWrite]);
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "k") {
         e.preventDefault();
-        searchInput.current?.focus();
+        if (mobileDrawer.visible) {
+          mobileDrawer.focusOnClose.current = searchInput.current;
+          setDrawer(false);
+        } else searchInput.current?.focus();
       }
       if (e.key === "Escape") {
         setMenu(null);
@@ -538,17 +597,13 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [mobileDrawer.visible]);
   useEffect(() => {
     if (notice) {
       const t = setTimeout(() => setNotice(""), 6500);
       return () => clearTimeout(t);
     }
   }, [notice]);
-  useEffect(() => {
-    if (!query)
-      end.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [data.messages.length, active, query, view]);
   useEffect(() => {
     document.documentElement.dataset.theme = visibleTheme(data.preferences);
     document.documentElement.style.fontSize = `${data.preferences.fontSize}px`;
@@ -592,29 +647,32 @@ export default function App() {
   };
   useEffect(() => {
     if (mode !== "vault" || !previewQueue.current.size || busy || syncBlock.current || syncLock.current) return;
-    const timer = setTimeout(() => void run(async () => {
+    const timer = setTimeout(() => {
       const current = session.current?.data;
       if (!current) return;
       const updates = new Map(previewQueue.current);
       previewQueue.current.clear();
-      let changed = false;
-      const messages = current.messages.map((message) => {
-        const pending = updates.get(message.id);
-        if (!pending) return message;
-        const allowed = previewUrls(message.text);
-        const values = new Map(message.linkPreviews?.map((p) => [p.url, p]));
-        for (const [url, value] of pending) if (allowed.includes(url)) values.set(url, value);
-        const linkPreviews = allowed.flatMap((url) => values.has(url) ? [values.get(url)!] : []);
-        if (JSON.stringify(linkPreviews) === JSON.stringify(message.linkPreviews || [])) return message;
-        changed = true;
-        return {...message, linkPreviews};
-      });
-      if (changed) await commit({...current, messages});
-    }), 600);
+      const applyPreviews = (vault: VaultData) => {
+        let changed = false;
+        const messages = vault.messages.map((message) => {
+          const pending = updates.get(message.id);
+          if (!pending) return message;
+          const allowed = previewUrls(message.text);
+          const values = new Map(message.linkPreviews?.map((preview) => [preview.url, preview]));
+          for (const [url, value] of pending) if (allowed.includes(url)) values.set(url, value);
+          const linkPreviews = allowed.flatMap((url) => values.has(url) ? [values.get(url)!] : []);
+          if (JSON.stringify(linkPreviews) === JSON.stringify(message.linkPreviews || [])) return message;
+          changed = true;
+          return { ...message, linkPreviews };
+        });
+        return changed ? { ...vault, messages } : vault;
+      };
+      if (applyPreviews(current) !== current) changes.current?.add("Enregistrer les aperçus", applyPreviews);
+    }, 600);
     return () => clearTimeout(timer);
   }, [previewRevision, mode, busy, data, modal, confirm, editing, draft, queuedByChannel, channelDragging, syncStatus]);
   const synchronize = useCallback(
-    async (conn = connection, force = false) => {
+    async (conn = connection, force = false, quiet = false) => {
       if (
         !conn ||
         cloudConnection.current !== conn ||
@@ -626,14 +684,16 @@ export default function App() {
       )
         return;
       if (!access.current || !identity) return;
+      const retry = syncRetries.current.get(conn);
+      if (quiet && retry && Date.now() < retry.after) return;
+      if (quiet && navigator.onLine === false) return;
+      const refreshQuota = !quiet || Date.now() - (lastCloudQuota.current.get(conn) ?? 0) >= 60_000;
       syncLock.current = true;
       let resolveSync!: () => void;
       syncDone.current = new Promise<void>((resolve) => {
         resolveSync = resolve;
       });
-      setSyncStatus("syncing");
-      setSyncError("");
-      setNeedsReconnect(false);
+      if (!quiet || readSyncState()?.dirty) setSyncStatus("syncing");
       lastSyncError.current = null;
       try {
         await publishAccess(conn, access.current);
@@ -643,14 +703,27 @@ export default function App() {
           keyBytes(access.current),
           identity.id,
           () => changes.current?.refresh(),
-          (done, total) => setSyncProgress(total ? { done, total } : null),
+          (done, total) => {
+            if (cloudConnection.current !== conn) return;
+            if (total) setSyncStatus("syncing");
+            setSyncProgress(total ? { done, total } : null);
+          },
+          refreshQuota,
         );
         if (cloudConnection.current !== conn) return;
         session.current = result.session;
         changes.current?.refresh();
-        setUsed(await result.session.usedBytes());
+        const currentUsage = await result.session.usedBytes();
+        if (cloudConnection.current !== conn || session.current !== result.session) return;
+        setUsed(currentUsage);
         setCloudBytes(result.cloudBytes);
-        setQuota(result.quota);
+        if (result.quota) {
+          setQuota(result.quota);
+          lastCloudQuota.current.set(conn, Date.now());
+        } else if (refreshQuota) lastCloudQuota.current.set(conn, Date.now());
+        syncRetries.current.delete(conn);
+        setSyncError("");
+        setNeedsReconnect(false);
         setSyncStatus(result.pending || readSyncState()?.dirty || changes.current?.unsaved ? "pending" : "synced");
       } catch (e) {
         if (cloudConnection.current !== conn) return;
@@ -660,6 +733,8 @@ export default function App() {
           changes.current?.refresh();
           setUsed(await e.session.usedBytes());
         }
+        const failures = Math.min((retry?.failures ?? 0) + 1, 4);
+        syncRetries.current.set(conn, { failures, after: Date.now() + Math.min(60_000, 5_000 * 2 ** failures) });
         setSyncStatus("error");
         const cause = e instanceof SyncFailure ? e.cause : e;
         setNeedsReconnect(cause instanceof CloudError && cause.code === "auth");
@@ -677,20 +752,23 @@ export default function App() {
   );
   useEffect(() => {
     if (connection && syncStatus === "pending" && !busy && !syncBlock.current) {
-      const t = setTimeout(() => void synchronize(), 1200);
+      const t = setTimeout(() => void synchronize(connection, false, true), 1200);
       return () => clearTimeout(t);
     }
   }, [connection, syncStatus, busy, synchronize, modal]);
   useEffect(() => {
     if (!connection) return;
     const onFocus = () => {
-      if (document.visibilityState === "visible") void synchronize();
+      if (document.visibilityState === "visible") void synchronize(connection, false, true);
     };
-    const onOnline = () => void synchronize();
+    const onOnline = () => {
+      syncRetries.current.delete(connection);
+      void synchronize(connection, false, true);
+    };
     document.addEventListener("visibilitychange", onFocus);
     window.addEventListener("online", onOnline);
     const timer = setInterval(
-      () => document.visibilityState === "visible" && void synchronize(),
+      () => document.visibilityState === "visible" && void synchronize(connection, false, true),
       5000,
     );
     return () => {
@@ -700,9 +778,11 @@ export default function App() {
     };
   }, [connection, synchronize]);
   const usesCloud = () => !!(cloudConnection.current || (identity && storageChoice(identity.id) === "drive"));
-  const hasPendingWork = () => !!(changes.current?.unsaved || busyRef.current || (usesCloud() && (syncLock.current || readSyncState()?.dirty)));
+  const hasPendingWork = () => !!(changes.current?.unsaved || draftWrites.current.size || busyRef.current || downloadDone.current || (usesCloud() && (syncLock.current || readSyncState()?.dirty)));
   const flushPendingWork = async (skipForeground = false) => {
     if (!skipForeground && localDone.current) await localDone.current;
+    while (downloadDone.current) await downloadDone.current;
+    while (draftWrites.current.size) await Promise.all(draftWrites.current);
     await changes.current?.flush();
     if (syncDone.current) await syncDone.current;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -731,15 +811,14 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (isDesktop) void pendingNativeWork(hasPendingWork()).catch(() => undefined);
-  }, [localPending, failedChanges.length, busy, syncStatus, connection]);
+  }, [localPending, failedChanges.length, draftWriteCount, busy, syncStatus, connection, !!downloading]);
   const lock = () => {
-    if (busyRef.current || syncLock.current || changes.current?.unsaved) {
+    if (busyRef.current || syncLock.current || changes.current?.unsaved || draftWrites.current.size || downloadDone.current) {
       setNotice("Attendez l’enregistrement des modifications avant de vous déconnecter.");
       return;
     }
     session.current?.lock();
     session.current = null;
-    composers.current.clear();
     previewQueue.current.clear();
     clearLinkPreviewCache();
     access.current = null;
@@ -747,7 +826,7 @@ export default function App() {
     setConnection(null);
     setData(createData());
     setQueuedByChannel({});
-    setDraft("");
+    setDraftTextByChannel({});
     setQuery("");
     setEditing(null);
     setModal(null);
@@ -760,15 +839,8 @@ export default function App() {
     setSyncStatus("local");
     setMode("login");
   };
-  const switchComposer = (id: string) => {
-    if (channel) composers.current.set(channel.id, draft);
-    const saved = composers.current.get(id);
-    composers.current.delete(id);
-    setDraft(saved || "");
-  };
   const choose = (id: string) => {
     setMenu(null);
-    switchComposer(id);
     setActive(id);
     setView("messages");
     setQuery("");
@@ -777,7 +849,6 @@ export default function App() {
   };
   const chooseSpace = (id: string, nextData = data) => {
     const nextChannel = channelsInSpace(nextData, id)[0]?.id || "";
-    switchComposer(nextChannel);
     setActiveSpace(id);
     setActive(nextChannel);
     setView("messages");
@@ -808,7 +879,7 @@ export default function App() {
         for (const item of items) {
           try {
             const file = typeof item === "string" ? await readNativeDroppedFile(item) : item;
-            const added = await currentSession.addFile(file);
+            const added = await currentSession.addFile(file, destination);
             setQueuedByChannel((all) => ({ ...all, [destination]: [...(all[destination] || []), added] }));
           } catch (error) {
             skipped++;
@@ -829,7 +900,7 @@ export default function App() {
     files: files => queueFiles(files, true), paths: paths => queueFiles(paths, true), error: setNotice});
   const removeQueued = (channelId: string, a: Attachment) =>
     void run(async () => {
-      if (session.current) await session.current.removeFile(a.id);
+      if (session.current) await session.current.removeDraftFile(channelId, a.id);
       setQueuedByChannel((all) => ({ ...all, [channelId]: (all[channelId] || []).filter((f) => f.id !== a.id) }));
       if (session.current) setUsed(await session.current.usedBytes());
     });
@@ -837,9 +908,9 @@ export default function App() {
     e?.preventDefault();
     if (busyRef.current || !channel || (!draft.trim() && !queued.length)) return;
     const message: Message = {id: crypto.randomUUID(), channelId: channel.id, text: draft.trim(), createdAt: new Date().toISOString(), attachments: queued, pinned: false};
-    setDraft("");
-    setQueuedByChannel(({ [channel.id]: _sent, ...rest }) => rest);
-    changes.current?.add("Envoyer le message", (current) => current.messages.some((m) => m.id === message.id) ? current : {...current, messages: [...current.messages, message]});
+    clearDraft(channel.id);
+    followSentMessage(channel.id);
+    changes.current?.add("Envoyer le message", (current) => current.messages.some((m) => m.id === message.id) ? current : {...current, messages: [...current.messages, message]}, undefined, { channelId: channel.id, draft: { text: draft, files: queued } });
   };
   const removeMessage = (message: Message) => setConfirm({
     text: "Supprimer ce message et ses pièces jointes ?",
@@ -852,37 +923,60 @@ export default function App() {
       });
     },
   });
-  const getFile = useCallback(
-    async (a: Attachment) => session.current?.readFile(a),
-    [],
-  );
-  const download = (a: Attachment) =>
-    void run(async () => {
-      setNotice("");
-      try {
-        const result = await saveAttachment(
-          a,
-          async () => session.current?.readFileBytes(a),
-          (progress) => setDownloading({ name: a.name, progress }),
-        );
-        if (result === "saved") setNotice(`Fichier enregistré · ${a.name}`);
-        if (result === "started") setNotice(`Téléchargement lancé · ${a.name}`);
-        if (result === "cancelled") setNotice(`Enregistrement annulé · ${a.name}`);
-      } catch (error) {
-        const detail = error instanceof Error ? ` ${error.message}` : "";
-        setNotice(`Téléchargement impossible · ${a.name}.${detail}`);
-      } finally {
-        setDownloading(null);
-      }
-    });
-  const preview = (a: Attachment) =>
-    void run(async () => {
+  const attachmentSession = useCallback(() => {
+    const current = session.current;
+    if (current && connection && cloudConnection.current === connection)
+      bindDriveAttachments(current, connection);
+    return current;
+  }, [connection]);
+  const getFile = useCallback(async (a: Attachment) => attachmentSession()?.readFile(a), [attachmentSession]);
+  const download = async (a: Attachment) => {
+    const current = attachmentSession();
+    if (!current || downloadDone.current) return;
+    let done!: () => void;
+    downloadDone.current = new Promise<void>((resolve) => { done = resolve; });
+    const isCurrent = () => session.current === current;
+    setNotice("");
+    try {
+      const result = await saveAttachment(a, () => current.readFileBytes(a), (progress) => {
+        if (isCurrent()) setDownloading({ name: a.name, progress });
+      });
+      if (!isCurrent()) return;
+      if (result === "saved") setNotice(`Fichier enregistré · ${a.name}`);
+      if (result === "started") setNotice(`Téléchargement lancé · ${a.name}`);
+      if (result === "cancelled") setNotice(`Enregistrement annulé · ${a.name}`);
+    } catch (error) {
+      if (isCurrent()) setNotice(error instanceof Error ? error.message : "Téléchargement impossible.");
+    } finally {
+      downloadDone.current = null;
+      setDownloading(null);
+      done();
+    }
+  };
+  const preview = async (a: Attachment) => {
+    const current = attachmentSession();
+    if (!current) return;
+    const request = Symbol();
+    activePreview.current = request;
+    const isCurrent = () => session.current === current && activePreview.current === request;
+    const wait = setTimeout(() => { if (isCurrent()) setLoadingPreview(a.name); }, 150);
+    try {
       const blob = await getFile(a);
+      if (!isCurrent()) return;
       if (!blob) throw new Error("Fichier indisponible.");
       const mime = videoMime(a);
       const media = mime && blob.type !== mime ? blob.slice(0, blob.size, mime) : blob;
       setGallery({ url: URL.createObjectURL(media), attachment: a });
-    });
+    } catch (error) {
+      if (isCurrent()) setNotice(error instanceof Error ? error.message : "Fichier indisponible.");
+    } finally {
+      clearTimeout(wait);
+      if (isCurrent()) {
+        activePreview.current = null;
+        setLoadingPreview(null);
+      }
+    }
+  };
   const openAttachment = (a: Attachment) =>
     a.mime.startsWith("image/") || videoMime(a) ? preview(a) : download(a);
   const exportBackup = (protection?: BackupProtection) =>
@@ -911,31 +1005,48 @@ export default function App() {
       ...current,
       preferences: apply(current.preferences),
     }));
-  const visible = data.messages.filter(
-    (m) =>
-      (query ? spaceChannelIds.has(m.channelId) : m.channelId === channel?.id) &&
-      (view !== "pins" || m.pinned) &&
-      (!query ||
-        `${m.text} ${m.attachments.map((a) => a.name).join(" ")}`
-          .toLocaleLowerCase()
-          .includes(query.toLocaleLowerCase())),
+  const searchTerm = query.trim().toLocaleLowerCase();
+  const isSearching = !!searchTerm;
+  const channelMessages = useMemo(
+    () => data.messages.filter((message) => message.channelId === channel?.id),
+    [data.messages, channel?.id],
   );
-  const pinned = data.messages.filter(
-    (m) => m.channelId === channel?.id && m.pinned,
-  );
-  const statusText =
-    syncStatus === "syncing"
-      ? syncProgress ? `Drive · ${syncProgress.done}/${syncProgress.total} fichiers` : "Synchronisation"
+  const pinned = useMemo(() => channelMessages.filter((message) => message.pinned), [channelMessages]);
+  const fileCount = useMemo(() => channelMessages.reduce((sum, message) => sum + message.attachments.length, 0), [channelMessages]);
+  const searchResults = useMemo(() => {
+    if (!searchTerm) return [];
+    const channelIds = new Set(channelsInSpace(data, space.id).map((item) => item.id));
+    return data.messages.filter((message) =>
+      channelIds.has(message.channelId) &&
+      [message.text, ...message.attachments.map((attachment) => attachment.name)]
+        .some((value) => value.toLocaleLowerCase().includes(searchTerm)),
+    );
+  }, [data, searchTerm, space.id]);
+  const visible = isSearching ? searchResults : view === "pins" ? pinned : channelMessages;
+  const showingChat = !isSearching && view === "messages";
+  const viewKey = isSearching ? `search:${space.id}:${searchTerm}` : `${view}:${space.id}:${channel?.id ?? ""}`;
+  const { conversation, newCount, highlighted, followSentMessage: followMessageInChat, jumpToMessage,
+    jumpToLatest, onConversationScroll } = useChatScroll({ channelId: channel?.id, showingChat, screenKey: viewKey, messages: visible });
+  const followSentMessage = (channelId: string) => {
+    followMessageInChat(channelId);
+    setView("messages");
+    setQuery("");
+  };
+  const statusText = localPending > 0
+    ? "Enregistrement…"
+    : failedChanges.length > 0
+      ? "Échec de l’enregistrement"
       : syncStatus === "synced"
-        ? "À jour sur le cloud"
-        : syncStatus === "pending"
-          ? "Envoi en attente"
-          : syncStatus === "error"
-            ? "À synchroniser"
-            : "";
+        ? "À jour sur Drive"
+        : syncProgress
+          ? `Drive : ${syncProgress.done}/${syncProgress.total} fichiers`
+          : "Enregistré ici";
+  const syncStatusDetail = syncStatus === "error" ? "Drive en attente"
+    : syncStatus === "syncing" ? "Synchronisation en cours"
+      : syncStatus === "pending" ? "Envoi en attente" : "";
 
   const signOut = () => {
-    if (busyRef.current || syncLock.current || changes.current?.unsaved) {
+    if (busyRef.current || syncLock.current || changes.current?.unsaved || downloadDone.current) {
       setNotice("Attendez l’enregistrement des modifications avant de vous déconnecter.");
       return;
     }
@@ -1017,7 +1128,7 @@ export default function App() {
             if (!local) {
               const next = manifest
                 ? await unlockVault(keyBytes(record))
-                : await openCloudVault(conn, keyBytes(record), user.id);
+                : await openCloudVault(conn, keyBytes(record), user.id, record.vaultId);
               if (next.data.id !== record.vaultId) {
                 next.lock();
                 throw new Error("La copie locale appartient à un autre espace. Exportez-la avant de continuer.");
@@ -1045,8 +1156,10 @@ export default function App() {
         }
       };
 
-      if (local && !isDesktop) void restoreDrive();
-      else await restoreDrive();
+      if (local) {
+        setSyncStatus("pending");
+        void restoreDrive();
+      } else await restoreDrive();
       return;
     }
     if (local) {
@@ -1114,6 +1227,7 @@ export default function App() {
             opts.connection,
             keyBytes(record),
             identity.id,
+            record.vaultId,
           );
       } else {
         const initial = createData(opts.limit);
@@ -1339,15 +1453,24 @@ export default function App() {
           <div className="profile-mini"><ProfileAvatar user={identity}/></div>
         </div>
       </nav>
-      {drawer && (
-        <div className="drawer-shade" onClick={() => setDrawer(false)} />
+      {mobileDrawer.visible && (
+        <div className="drawer-shade" aria-hidden="true" onClick={() => setDrawer(false)} />
       )}
-      <aside className={`sidebar ${drawer ? "open" : ""}`}>
+      <aside
+        ref={mobileDrawer.sidebar}
+        id="notes-sidebar"
+        className={`sidebar ${drawer ? "open" : ""}`}
+        inert={mobileDrawer.compact && !drawer}
+        role={mobileDrawer.visible ? "dialog" : undefined}
+        aria-modal={mobileDrawer.visible || undefined}
+        aria-label="Salons"
+      >
         <header className="workspace">
           <button className="space-heading" disabled={busy} aria-label="Changer d’espace" onClick={() => setModal("spaces")}>
             <span className="space-heading-name">{(space.image || space.icon) && <span className="space-heading-image"><SpaceIllustration space={space} /></span>}<strong>{space.name}</strong></span><ChevronDown size={17} />
           </button>
           <button
+            ref={mobileDrawer.closeButton}
             className="icon-button mobile-close"
             aria-label="Fermer les salons"
             onClick={() => setDrawer(false)}
@@ -1359,7 +1482,8 @@ export default function App() {
         <button
           className="sidebar-search"
           onClick={() => {
-            searchInput.current?.focus();
+            if (mobileDrawer.visible) mobileDrawer.focusOnClose.current = searchInput.current;
+            else searchInput.current?.focus();
             setDrawer(false);
           }}
         >
@@ -1446,19 +1570,22 @@ export default function App() {
           </button>
         </div>
       </aside>
-      <main ref={dropTarget} className={`main ${droppingFiles ? "file-drop-active" : ""}`}>
+      <main ref={dropTarget} className={`main ${droppingFiles ? "file-drop-active" : ""}`} inert={mobileDrawer.visible}>
         {droppingFiles && <div className="file-drop-overlay" role="status"><div><Paperclip size={38}/><strong>Joindre au brouillon dans #{channel?.name}</strong><span>Relâchez vos fichiers</span></div></div>}
         <header className="topbar">
           <div className="channel-heading">
             <button
+              ref={mobileDrawer.opener}
               className="icon-button mobile-menu"
               onClick={() => setDrawer(true)}
               aria-label="Ouvrir les salons"
+              aria-expanded={mobileDrawer.visible}
+              aria-controls="notes-sidebar"
             >
               <Menu size={22} />
             </button>
             <ChannelIcon size={22} />
-            <h1>{query ? "Recherche" : channel?.name || "Notes"}</h1>
+            <h1>{isSearching ? "Recherche" : channel?.name || "Notes"}</h1>
             <span className="header-description">{channel?.description}</span>
           </div>
           <div className="header-actions">
@@ -1485,13 +1612,16 @@ export default function App() {
               className={`icon-button ${view === "pins" ? "accent" : ""}`}
               title="Messages épinglés"
               aria-label="Messages épinglés"
-              onClick={() => setView(view === "pins" ? "messages" : "pins")}
+              onClick={() => {
+                setView(!isSearching && view === "pins" ? "messages" : "pins");
+                setQuery("");
+              }}
             >
               <Pin size={18} />
               {pinned.length > 0 && <i className="notification-dot" />}
             </button>
             <button
-              className="icon-button"
+              className="icon-button channel-options"
               title="Modifier le salon"
               aria-label="Modifier le salon"
               disabled={!channel}
@@ -1535,29 +1665,21 @@ export default function App() {
         <div className="subbar">
           <div className="view-tabs">
             <button
-              className={view === "messages" ? "active" : ""}
-              onClick={() => setView("messages")}
+              className={!isSearching && view === "messages" ? "active" : ""}
+              onClick={() => { setView("messages"); setQuery(""); }}
             >
               <MessageSquare size={14} />
               Messages
             </button>
             <button
-              className={view === "files" ? "active" : ""}
-              onClick={() => setView("files")}
+              className={!isSearching && view === "files" ? "active" : ""}
+              onClick={() => { setView("files"); setQuery(""); }}
             >
               <Paperclip size={14} />
               Fichiers
-              {data.messages
-                .filter((m) => m.channelId === channel?.id)
-                .reduce((n, m) => n + m.attachments.length, 0) > 0 && (
-                <span>
-                  {data.messages
-                    .filter((m) => m.channelId === channel?.id)
-                    .reduce((n, m) => n + m.attachments.length, 0)}
-                </span>
-              )}
+              {fileCount > 0 && <span>{fileCount}</span>}
             </button>
-            {view === "pins" && (
+            {!isSearching && view === "pins" && (
               <button className="active" onClick={() => setView("pins")}>
                 <Pin size={14} />
                 Épinglés
@@ -1567,6 +1689,7 @@ export default function App() {
           {syncStatus !== "local" && (
             <button
               className={`sync-badge ${syncStatus === "error" ? "error" : ""}`}
+              title={syncStatusDetail || statusText}
               onClick={() =>
                 connection && !needsReconnect ? void synchronize() : openDriveConnection()
               }
@@ -1582,15 +1705,20 @@ export default function App() {
                 <span className="tiny-dot" />
               )}
               <span aria-live="polite">{statusText}</span>
+              {syncStatusDetail && !syncProgress && localPending === 0 && <span className="sync-detail">{syncStatusDetail}</span>}
             </button>
           )}
         </div>
+        <div className="conversation-shell">
         <section
+          ref={conversation}
+          tabIndex={-1}
+          onScroll={onConversationScroll}
           className="conversation"
-          aria-label={view === "files" ? "Fichiers" : "Messages"}
+          aria-label={isSearching ? "Résultats de recherche" : view === "files" ? "Fichiers" : "Messages"}
           onClick={() => menu && setMenu(null)}
         >
-          {!channel && !query && (
+          {!channel && !isSearching && (
             <div className="empty-workspace">
               <div className="welcome-icon">
                 <MessageSquare size={32} strokeWidth={1.5} />
@@ -1608,7 +1736,7 @@ export default function App() {
               </button>
             </div>
           )}
-          {!!channel && !query && view === "messages" && (
+          {!!channel && !isSearching && view === "messages" && (
             <div className="channel-welcome">
               <div className="welcome-icon">
                 <ChannelIcon size={32} strokeWidth={1.5} />
@@ -1628,7 +1756,7 @@ export default function App() {
               </button>
             </div>
           )}
-          {query && (
+          {isSearching && (
             <div className="results-heading">
               <h2>Résultats pour « {query} »</h2>
               <span>
@@ -1636,14 +1764,14 @@ export default function App() {
               </span>
             </div>
           )}
-          {view === "pins" && (
+          {!isSearching && view === "pins" && (
             <div className="results-heading">
               <h2>Messages épinglés</h2>
               <span>{visible.length} dans ce salon</span>
             </div>
           )}
-          {(channel || query) &&
-            (view === "files" ? (
+          {(channel || isSearching) &&
+            (!isSearching && view === "files" ? (
               <div className="file-grid">
                 {visible.flatMap((m) =>
                   m.attachments.map((a) => (
@@ -1696,9 +1824,9 @@ export default function App() {
                   const prior = visible[index - 1];
                   const separator =
                     !prior || day(prior.createdAt) !== day(m.createdAt);
-                  const compact = !query && view === "messages" && continuesMessageGroup(prior, m);
+                  const compact = !isSearching && view === "messages" && continuesMessageGroup(prior, m);
                   const next = visible[index + 1];
-                  const followed = !query && view === "messages" && !!next && continuesMessageGroup(m, next);
+                  const followed = !isSearching && view === "messages" && !!next && continuesMessageGroup(m, next);
                   return (
                     <div key={m.id}>
                       {separator && (
@@ -1707,7 +1835,9 @@ export default function App() {
                         </div>
                       )}
                       <article
-                        className={`message ${m.pinned ? "pinned" : ""} ${compact ? "message-continuation" : ""} ${followed ? "group-continues" : ""}`}
+                        id={`note-${m.id}`}
+                        tabIndex={-1}
+                        className={`message ${highlighted === m.id ? "chat-jump-highlight" : ""} ${m.pinned ? "pinned" : ""} ${compact ? "message-continuation" : ""} ${followed ? "group-continues" : ""}`}
                       >
                         {compact ? <time className="message-inline-time" dateTime={m.createdAt}
                           title={new Date(m.createdAt).toLocaleString("fr-FR")} aria-label={`Envoyé à ${time(m.createdAt)}`}>
@@ -1728,10 +1858,11 @@ export default function App() {
                                 Épinglé
                               </span>
                             )}
-                            {query && (
+                            {isSearching && (
                               <button
                                 className="result-channel"
-                                onClick={() => choose(m.channelId)}
+                                title="Aller au message"
+                                onClick={() => { choose(m.channelId); jumpToMessage(m); }}
                               >
                                 #
                                 {
@@ -1879,14 +2010,14 @@ export default function App() {
                   <div className="empty-state">
                     <MessageSquare size={32} />
                     <h3>
-                      {query
+                      {isSearching
                         ? "Rien trouvé."
                         : view === "pins"
                           ? "Rien d’épinglé pour le moment."
                           : "Le début de quelque chose."}
                     </h3>
                     <p>
-                      {query
+                      {isSearching
                         ? "Essayez un autre mot."
                         : view === "pins"
                           ? "Gardez les messages utiles à portée de main."
@@ -1896,8 +2027,14 @@ export default function App() {
                 )}
               </div>
             ))}
-          <div ref={end} />
         </section>
+        {showingChat && newCount > 0 && (
+          <button type="button" className="chat-new-messages" onClick={jumpToLatest}>
+            <ArrowDown size={15} />
+            {newCount === 1 ? "Nouveau message" : `${newCount} nouveaux messages`}
+          </button>
+        )}
+        </div>
         {!!channel && (
           <div className="composer-wrap" onPaste={event => {
             const images = clipboardImages(event.clipboardData);
@@ -1913,8 +2050,12 @@ export default function App() {
               <div className="queued-files">
                 {queued.map((a) => (
                   <div key={a.id}>
-                    <Paperclip size={13} />
-                    <span>{a.name}</span>
+                    {a.mime.startsWith("image/") && a.size <= 20 * 1024 ** 2 ? (
+                      <span className="queued-file-thumb" aria-hidden="true">
+                        <AttachmentImage attachment={a} load={getFile} />
+                      </span>
+                    ) : <Paperclip size={15} aria-hidden="true" />}
+                    <span title={a.name}>{a.name}</span>
                     <button
                       aria-label={`Retirer ${a.name}`}
                       onClick={() => removeQueued(channel.id, a)}
@@ -1943,6 +2084,7 @@ export default function App() {
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 rows={1}
+                enterKeyHint="enter"
                 maxLength={100000}
                 onKeyDown={(e) => {
                   if (
@@ -2003,6 +2145,8 @@ export default function App() {
             <progress aria-label="Progression de l’enregistrement" max={100} value={downloading.progress.percent} />
           )}
         </div>
+      ) : loadingPreview ? (
+        <div className="toast download-status" role="status">Ouverture de {loadingPreview}…</div>
       ) : notice && <Toast text={notice} onClose={() => setNotice("")} />}
       {installOffer && desktopDownload && (
         <Modal title="Installer Notes" onClose={dismissInstall}>
@@ -2037,14 +2181,14 @@ export default function App() {
       {gallery && (videoMime(gallery.attachment) ? (
         <Modal title={gallery.attachment.name} onClose={() => setGallery(null)} wide>
           <AttachmentVideo key={gallery.url} url={gallery.url} name={gallery.attachment.name}
-            onDownload={() => download(gallery.attachment)} downloading={busy} />
+            onDownload={() => download(gallery.attachment)} downloading={!!downloading} />
         </Modal>
       ) : (
         <ImageViewer
           url={gallery.url}
           name={gallery.attachment.name}
           onDownload={() => download(gallery.attachment)}
-          downloading={busy}
+          downloading={!!downloading}
           onClose={() => setGallery(null)}
         />
       ))}
@@ -2129,6 +2273,10 @@ export default function App() {
                 const messages = current.messages.filter((m) => !removed.has(m.channelId));
                 const attachments = current.messages.filter((m) => removed.has(m.channelId)).flatMap((m) => m.attachments);
                 await commit({ ...current, spaces: spacesOf(current).filter((s) => s.id !== id), channels: current.channels.filter((c) => !removed.has(c.id)), messages });
+                for (const channelId of removed) {
+                  await session.current?.discardDraft(channelId);
+                  clearDraft(channelId);
+                }
                 const remaining = new Set(session.current?.data.messages.flatMap((m) => m.attachments.map((a) => a.id)));
                 for (const a of attachments) if (!remaining.has(a.id)) await session.current?.removeFile(a.id);
                 if (session.current) setUsed(await session.current.usedBytes());
@@ -2150,7 +2298,6 @@ export default function App() {
                 ? data.channels.map((x) => (x.id === c.id ? c : x))
                 : [...data.channels, c];
               await commit({ ...data, channels: next });
-              switchComposer(c.id);
               setActiveSpace(c.spaceId || space.id);
               setActive(c.id);
               setModal(null);
@@ -2179,13 +2326,12 @@ export default function App() {
                             (m) => m.channelId !== id,
                           ),
                         });
+                        await session.current?.discardDraft(id);
+                        clearDraft(id);
                         for (const a of attachments)
                           await session.current?.removeFile(a.id);
                         if (session.current)
                           setUsed(await session.current.usedBytes());
-                        setActive(
-                          spaceChannels.find((c) => c.id !== id)?.id || "",
-                        );
                       });
                     },
                   });
@@ -2227,7 +2373,7 @@ export default function App() {
           cloudBytes={cloudBytes}
           quota={quota}
           connection={connection}
-          busy={busy || syncStatus === "syncing"}
+          busy={busy}
           onClose={() => setModal(null)}
           onAppearanceChange={changeAppearance}
           onLimitChange={(limitBytes) => void run(() => commit({
@@ -2249,7 +2395,12 @@ export default function App() {
               },
             });
           }}
-          onDisconnect={() => {
+          onDisconnect={() => void run(async () => {
+            const current = attachmentSession();
+            if (syncDone.current) await syncDone.current;
+            await current?.cacheRemoteAttachments();
+            if (session.current !== current) return;
+            if (current) bindDriveAttachments(current, null);
             rememberStorage(identity.id, "local");
             cloudConnection.current = null;
             void connection?.disconnect();
@@ -2259,7 +2410,7 @@ export default function App() {
             setCloudBytes(0);
             setNeedsReconnect(false);
             setSyncError("");
-          }}
+          })}
           onUpdate={() =>
             void run(async () => {
               const result = await checkForUpdate();
@@ -2285,6 +2436,7 @@ export default function App() {
               action: () => {
                 setConfirm(null);
                 void run(async () => {
+                  while (draftWrites.current.size) await Promise.all(draftWrites.current);
                   await changes.current?.flush();
                   if (syncDone.current) await syncDone.current;
                   session.current?.lock();
@@ -2299,7 +2451,7 @@ export default function App() {
                   setUsed(0);
                   setCloudBytes(0);
                   setQuota(null);
-                  setDraft("");
+                  setDraftTextByChannel({});
                   setQueuedByChannel({});
                 });
               },

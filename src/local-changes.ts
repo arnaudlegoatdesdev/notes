@@ -1,11 +1,13 @@
 import type { VaultData } from "./core/types";
 import type { VaultSession } from "./core/vault";
+import type { Draft } from "./core/composer-state";
 import { stampChanges } from "./merge";
 
 export interface LocalChange {
   id: string; label: string; state: "queued" | "saving" | "failed"; error?: string;
   apply: (data: VaultData) => VaultData; at: string;
   session: VaultSession; after?: (session: VaultSession) => Promise<void>;
+  sentDraft?: { channelId: string; draft: Draft };
 }
 /** Optimistic UI over a serial, durable local queue. No network work belongs here. */
 export class LocalChanges {
@@ -29,10 +31,10 @@ export class LocalChanges {
     if (session) this.options.data(this.entries.reduce((data, e) => e.apply(data), session.data));
     this.options.state(this.pending, this.entries.filter((e) => e.state === "failed"));
   }
-  add(label: string, apply: LocalChange["apply"], after?: LocalChange["after"]) {
+  add(label: string, apply: LocalChange["apply"], after?: LocalChange["after"], sentDraft?: LocalChange["sentDraft"]) {
     const session = this.options.session();
     if (!session) return;
-    const entry: LocalChange = {id: crypto.randomUUID(), label, state: "queued", at: new Date().toISOString(), apply, session, after};
+    const entry: LocalChange = {id: crypto.randomUUID(), label, state: "queued", at: new Date().toISOString(), apply, session, after, sentDraft};
     this.entries.push(entry);
     this.refresh();
     this.schedule(entry);
@@ -45,7 +47,7 @@ export class LocalChanges {
       try {
         if (this.options.session() !== entry.session) throw new Error("Le compte Notes a changé.");
         entry.state = "saving";
-        await entry.session.update((current) => stampChanges(current, entry.apply(current), entry.at));
+        await entry.session.update((current) => stampChanges(current, entry.apply(current), entry.at), entry.sentDraft);
         this.options.saved();
         await entry.after?.(entry.session);
         this.entries = this.entries.filter((e) => e !== entry);

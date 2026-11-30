@@ -4,7 +4,7 @@ Une application personnelle pour les mémos, les photos et les fichiers, organis
 
 > Projet personnel développé rapidement à la demande de plusieurs personnes, avec une aide importante de l’IA pour le code, l’interface et la documentation. Il est indépendant de ma formation et de tout travail scolaire. Il ne représente pas une évaluation de mes compétences ou de mon apprentissage.
 
-[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.10/Notes_0.4.10_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.10/Notes_0.4.10_universal.dmg)
+[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.11/Notes_0.4.11_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.11/Notes_0.4.11_universal.dmg)
 
 ## Utilisation
 
@@ -121,3 +121,9 @@ Importez une sauvegarde existante vers un autre compte Google. Les espaces, salo
 ### Version 0.4.8
 
 Les pièces jointes peuvent dépasser 25 Mio. La place disponible, le quota et la mémoire de l’appareil déterminent la taille utilisable. Mettez vos appareils à jour avant de synchroniser un fichier de plus de 25 Mio. Les vidéos s’ouvrent dans Notes depuis un message ou l’onglet **Fichiers**, selon les formats pris en charge par l’appareil.
+
+### Version 0.4.11
+
+Notes ouvre la copie locale pendant que Drive se reconnecte. Sur un nouvel appareil, les messages s’ouvrent après la récupération de leurs métadonnées. Les pièces jointes se chargent quand elles deviennent utiles. Le statut distingue l’enregistrement local de la synchronisation Drive.
+
+Notes rouvre votre dernier salon et conserve les brouillons chiffrés et leurs pièces jointes sur cet appareil. Le fil garde sa position de lecture, la recherche ouvre le message trouvé et les images collées affichent une vignette dans la saisie. Les actions principales sont plus faciles à atteindre sur téléphone.
