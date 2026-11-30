@@ -114,6 +114,7 @@ import TextAttachment from "./components/TextAttachment";
 import { textPreviewKind } from "./text-preview";
 import AttachmentImage from "./components/AttachmentImage";
 import AttachmentVideo from "./components/AttachmentVideo";
+import VideoThumbnail from "./components/VideoThumbnail";
 import { videoMime } from "./video-attachment";
 import ImageViewer from "./components/ImageViewer";
 import ProfileAvatar from "./components/ProfileAvatar";
@@ -296,6 +297,7 @@ export default function App() {
   const localDone = useRef<Promise<void> | null>(null);
   const lastSyncError = useRef<Error | null>(null);
   const [identity, setIdentity] = useState<GoogleUser | null>(null);
+  const videoThumbnails = useMemo(() => new Map<string, Blob>(), [data.id, identity?.id]);
   const profileRefresh = useRef(new Set<string>());
 
   const [active, setActive] = useState("");
@@ -1774,31 +1776,32 @@ export default function App() {
             (!isSearching && view === "files" ? (
               <div className="file-grid">
                 {visible.flatMap((m) =>
-                  m.attachments.map((a) => (
-                    <button
-                      key={`${m.id}-${a.id}`}
-                      className="file-tile"
-                      onClick={() => openAttachment(a)}
-                      aria-label={
-                        a.mime.startsWith("image/")
-                          ? `Agrandir ${a.name}`
-                          : videoMime(a) ? `Lire ${a.name}` : `Télécharger ${a.name}`
-                      }
-                    >
-                      {a.mime.startsWith("image/") ? (
-                        <AttachmentImage attachment={a} load={getFile} tile />
-                      ) : (
-                        <div className="file-tile-icon">
-                          {videoMime(a) ? <Play size={30} /> : <FileText size={30} />}
-                        </div>
-                      )}
-                      <strong>{a.name}</strong>
-                      <span>
-                        {bytes(a.size)}
-                        {videoMime(a) ? <Play size={14} /> : <Download size={14} />}
-                      </span>
-                    </button>
-                  )),
+                  m.attachments.map((a) => {
+                    const image = a.mime.startsWith("image/");
+                    const video = videoMime(a);
+                    return (
+                      <button
+                        key={`${m.id}-${a.id}`}
+                        className="file-tile"
+                        onClick={() => openAttachment(a)}
+                        aria-label={`${image ? "Agrandir" : video ? "Lire" : "Télécharger"} ${a.name}`}
+                      >
+                        {image ? (
+                          <AttachmentImage attachment={a} load={getFile} tile />
+                        ) : video ? (
+                          <VideoThumbnail attachment={a} mime={video} load={getFile} cache={videoThumbnails}
+                            openedVideo={gallery?.attachment.id === a.id ? gallery.url : undefined} />
+                        ) : (
+                          <div className="file-tile-icon"><FileText size={30} /></div>
+                        )}
+                        <strong>{a.name}</strong>
+                        <span>
+                          {bytes(a.size)}
+                          {video ? <Play size={14} /> : <Download size={14} />}
+                        </span>
+                      </button>
+                    );
+                  }),
                 )}
                 {!visible.some((m) => m.attachments.length) && (
                   <div className="empty-state">

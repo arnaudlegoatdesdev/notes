@@ -2549,13 +2549,35 @@ input[type="file"] {
 .image-open:focus-visible .image-enlarge {
   opacity: 1;
 }
-.tile-image {
+.tile-image,
+.video-thumbnail {
   height: 130px;
   border-radius: 6px;
   margin-bottom: 15px;
 }
 .tile-image > img {
   object-fit: cover;
+}
+.video-thumbnail {
+  position: relative;
+  overflow: hidden;
+}
+.video-thumbnail > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.video-thumbnail-play {
+  display: grid;
+  place-items: center;
+  position: relative;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #000a;
+  color: #fff;
 }
 .image-viewer {
   position: fixed;
@@ -2640,7 +2662,8 @@ input[type="file"] {
   .attachment-image {
     height: 190px;
   }
-  .tile-image {
+  .tile-image,
+  .video-thumbnail {
     height: 110px;
   }
   .image-enlarge {

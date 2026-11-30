@@ -4,7 +4,7 @@ Une application personnelle pour les mémos, les photos et les fichiers, organis
 
 > Projet personnel développé rapidement à la demande de plusieurs personnes, avec une aide importante de l’IA pour le code, l’interface et la documentation. Il est indépendant de ma formation et de tout travail scolaire. Il ne représente pas une évaluation de mes compétences ou de mon apprentissage.
 
-[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.12/Notes_0.4.12_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.12/Notes_0.4.12_universal.dmg)
+[Ouvrir Notes](https://notes.flion.fr/) · [Télécharger Windows](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.13/Notes_0.4.13_x64-setup.exe) · [Télécharger macOS](https://github.com/arnaudlegoatdesdev/notes/releases/download/v0.4.13/Notes_0.4.13_universal.dmg)
 
 ## Utilisation
 
@@ -131,3 +131,7 @@ Notes rouvre votre dernier salon et conserve les brouillons chiffrés et leurs p
 ### Version 0.4.12
 
 La sélection dans le fil permet de copier le texte des messages. Les noms, heures, mentions « modifié » et libellés de Notes restent hors de la sélection. Le texte des champs de saisie reste sélectionnable.
+
+### Version 0.4.13
+
+L’onglet **Fichiers** affiche des vignettes extraites des vidéos. Un clic ouvre le lecteur. Les vidéos de plus de 64 Mio obtiennent une vignette à la première ouverture si leur format est lisible sur l’appareil.
